@@ -1,13 +1,16 @@
-"""Scheduled tasks tests (integration / HTTP half).
+"""Scheduled tasks tests (HTTP contract).
 
 Integration tests for the user-facing scheduled-tasks HTTP API in
 ``onyx.server.features.build.scheduled_tasks.api``.
 
-Hits the real backend over HTTP. The executor / dispatch state-machine
-half is covered in
-``tests/external_dependency_unit/craft/test_scheduled_task_executor.py``
-— this file deliberately stays at the HTTP boundary and never invokes
-the executor directly.
+Runs in the standard integration matrix against the in-process ``TestClient``
+with a stubbed sandbox manager (see ``conftest.py``). None of these tests touch
+the sandbox at all — they only exercise task CRUD, cron compilation, run-row
+side effects, and pagination. Internal dispatcher and cleanup contracts are
+covered in
+``tests/external_dependency_unit/craft/test_scheduled_task_executor.py``; this
+file deliberately stays at the HTTP boundary and never invokes the executor
+directly.
 """
 
 from __future__ import annotations
@@ -320,18 +323,3 @@ def test_list_runs_paginates_by_started_at_cursor(admin_user: DATestUser) -> Non
     assert len(page_two_body["items"]) >= 1
     # The two pages do not return the same run row.
     assert page_one_body["items"][0]["id"] != page_two_body["items"][0]["id"]
-
-
-# NOTE: ``test_scheduled_run_session_excluded_from_sidebar`` was relocated
-# to ``backend/tests/external_dependency_unit/craft/test_session_lifecycle.py``
-# (``TestSidebarOriginFilter.test_scheduled_origin_session_excluded_from_sidebar_listing``).
-#
-# The original test inserted ``BuildSession`` + ``BuildMessage`` rows
-# directly via ``get_session_with_current_tenant`` — an integration-shaped
-# ext-dep assertion that bypasses the API. Moving it to ext-dep keeps the
-# DB-row-visibility check at the right layer; ``GET /api/build/sessions``
-# HTTP-shape is covered by the sidebar listing tests elsewhere.
-#
-# Driving this through the API in integration would require a running
-# celery worker to execute the scheduled-task fire and insert the
-# ``origin=SCHEDULED`` row — not currently guaranteed in integration CI.
