@@ -17,6 +17,7 @@ from uuid import UUID
 import httpx
 import pytest
 
+from onyx.server.features.build.sandbox.factory import get_sandbox_manager
 from tests.integration.common_utils import http_client
 from tests.integration.common_utils.constants import ADMIN_USER_NAME
 from tests.integration.common_utils.managers.build_session import BuildSessionManager
@@ -75,7 +76,9 @@ def llm_provider(admin_user: DATestUser) -> DATestLLMProvider:
 
 
 @pytest.fixture(scope="module")
-def shared_session(request: pytest.FixtureRequest) -> tuple[DATestUser, UUID]:
+def shared_session(
+    request: pytest.FixtureRequest,
+) -> Generator[tuple[DATestUser, UUID], None, None]:
     """One provisioned session + sandbox, shared across a module's tests.
 
     Provisioning a Docker/K8s sandbox per test dominates this lane's runtime, so
@@ -89,8 +92,19 @@ def shared_session(request: pytest.FixtureRequest) -> tuple[DATestUser, UUID]:
     that mutate-and-assert session-scoped state -- upload counts/bytes against
     caps, message turns, create/delete/restore, or "pristine empty session"
     checks -- must create their own per-test session.
+
+    On teardown the real sandbox is terminated best-effort so the module does
+    not leak a running container/pod (``delete_session`` would not).
     """
     slug = request.module.__name__.rsplit(".", 1)[-1].replace("_", "-")
     owner = UserManager.create(name=f"craft-shared-{slug}")
     body = BuildSessionManager.create(owner)
-    return owner, UUID(body["id"])
+    sandbox = body.get("sandbox")
+    try:
+        yield owner, UUID(body["id"])
+    finally:
+        if sandbox and sandbox.get("id"):
+            try:
+                get_sandbox_manager().terminate(UUID(sandbox["id"]))
+            except Exception:
+                pass

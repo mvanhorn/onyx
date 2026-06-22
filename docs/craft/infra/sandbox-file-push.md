@@ -396,17 +396,16 @@ backend/onyx/server/features/build/sandbox/
 │                       #   RetriableWriteError, FatalWriteError
 │                       #   (merged with existing SandboxInfo, LLMProviderConfig, etc.)
 ├── base.py             # push_to_sandbox + push_to_sandboxes (concrete) + 1 abstract method
-├── kubernetes/
-│   ├── kubernetes_sandbox_manager.py  # write+find via tarball+HTTP;
-│   │                                  #   _build_targz, _build_push_auth_header (private)
-│   └── docker/
-│       └── daemon/     # in-pod push daemon — self-contained, no onyx.* imports,
-│           ├── server.py   # FastAPI app on :8731  (invoked as `python -m sandbox_daemon.server`)
-│           └── extract.py  # safe_extract_then_atomic_swap + reject-list checks
-└── local/local_sandbox_manager.py     # write+find via shutil
+└── kubernetes/
+    ├── kubernetes_sandbox_manager.py  # write+find via tarball+HTTP;
+    │                                  #   _build_targz, _build_push_auth_header (private)
+    └── docker/
+        └── daemon/     # in-pod push daemon — self-contained, no onyx.* imports,
+            ├── server.py   # FastAPI app on :8731  (invoked as `python -m sandbox_daemon.server`)
+            └── extract.py  # safe_extract_then_atomic_swap + reject-list checks
 ```
 
-No `pusher.py` module — `push_to_sandbox` and `push_to_sandboxes` are concrete methods on `SandboxManager`'s base class (§4). Push types (`PushResult`, `PushFailure`, etc.) live in `models.py` alongside the existing sandbox models. Tarball building (`_build_targz`) and auth header construction (`_build_push_auth_header`) are private functions in `kubernetes_sandbox_manager.py`, not separate modules. The daemon is a self-contained package under `image/sandbox_daemon/` with no `onyx.*` imports; it is copied to `/workspace/sandbox_daemon/` in the sandbox image. The local implementation uses only `shutil` + `os.rename` for atomic swap; no daemon dependency.
+No `pusher.py` module — `push_to_sandbox` and `push_to_sandboxes` are concrete methods on `SandboxManager`'s base class (§4). Push types (`PushResult`, `PushFailure`, etc.) live in `models.py` alongside the existing sandbox models. Tarball building (`_build_targz`) and auth header construction (`_build_push_auth_header`) are private functions in `kubernetes_sandbox_manager.py`, not separate modules. The daemon is a self-contained package under `image/sandbox_daemon/` with no `onyx.*` imports; it is copied to `/workspace/sandbox_daemon/` in the sandbox image.
 
 ### Per-feature push helpers
 
@@ -442,11 +441,8 @@ Dockerfile changes:
 - Implement `write_files_to_sandbox` using `CoreV1Api` + tar.gz + HTTP to the in-pod daemon.
 - Modifications in `_create_sandbox_pod`: add labels (§6), add the `ONYX_SANDBOX_PUSH_PUBLIC_KEY` env var (plain base64 public-key value), expose container port 8731.
 
-**`local_sandbox_manager.py`**:
-- Implement `write_files_to_sandbox` using `shutil` writes and `os.rename` for atomic swap.
-
-**Both managers** — modifications in `setup_session_workspace`:
-- Call each feature's `push_to_pod(...)` instead of writing AGENTS.md / opencode.json / skills via the existing bash heredoc (k8s) or direct file writes (local).
+**Modifications in `setup_session_workspace`:**
+- Call each feature's `push_to_pod(...)` instead of writing AGENTS.md / opencode.json / skills via the existing bash heredoc.
 - Same call at the wakeup hook (§8).
 
 ### Helm chart

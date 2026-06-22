@@ -1,6 +1,6 @@
 """Fixtures for build mode tests.
 
-See ``docs/craft/test-master-plan.md`` Part V for the contract these fixtures
+See ``docs/craft/tests/coverage-and-overview.md`` Part V for the contract these fixtures
 honour and the broader test layer model.
 """
 
@@ -37,7 +37,6 @@ from onyx.db.models import Sandbox
 from onyx.db.models import Skill
 from onyx.db.models import Skill__UserGroup
 from onyx.db.models import User
-from onyx.db.models import User__UserGroup
 from onyx.db.models import UserGroup
 from onyx.db.models import UserRole
 from onyx.file_store.file_store import get_default_file_store
@@ -93,26 +92,6 @@ def _best_effort_delete(model: type[Any], ids: Iterable[Any]) -> None:
                     row = session.get(model, row_id)
                     if row is not None:
                         session.delete(row)
-                session.commit()
-        finally:
-            CURRENT_TENANT_ID_CONTEXTVAR.reset(token)
-    except Exception:
-        pass
-
-
-def _best_effort_delete_memberships(group_ids: list[int]) -> None:
-    """Delete User__UserGroup rows for the given groups (composite PK, so not
-    deletable by ``_best_effort_delete``). Best-effort."""
-    if not group_ids:
-        return
-    try:
-        token = CURRENT_TENANT_ID_CONTEXTVAR.set(POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE)
-        try:
-            with get_session_with_current_tenant() as session:
-                session.execute(text("SET lock_timeout = '10s'"))
-                session.query(User__UserGroup).filter(
-                    User__UserGroup.user_group_id.in_(group_ids)
-                ).delete(synchronize_session=False)
                 session.commit()
         finally:
             CURRENT_TENANT_ID_CONTEXTVAR.reset(token)
@@ -318,106 +297,6 @@ def build_session_with_user(
     return _make
 
 
-@pytest.fixture(scope="function")
-def granted_users(
-    db_session: Session,
-    request: pytest.FixtureRequest,
-    tenant_context: None,  # noqa: ARG001
-) -> Callable[..., dict[str, list[User]]]:
-    """Factory: create users + sandboxes + groups in one call.
-
-    Example
-    -------
-    ::
-
-        cohort = granted_users(grants={"engineering": [None, None], "ops": [None]})
-
-    Each value in the grants dict is interpreted as a list whose **length** is
-    the number of users to create for that group. The factory creates the
-    group if missing, creates fresh users for each slot, creates a sandbox per
-    user (status=RUNNING), and links users to the group. Returns the
-    realised mapping of group name → list of users.
-    """
-    password_helper = PasswordHelper()
-    created_user_ids: list[UUID] = []
-    created_group_ids: list[int] = []
-
-    # Delete users (cascades their sandboxes / sessions / memberships), then
-    # any membership left by a pre-existing user (its user_group_id FK is
-    # RESTRICT, so it would block the group delete), then the groups we made.
-    # Best-effort so teardown can't fail a test.
-    def _cleanup() -> None:
-        _best_effort_delete(User, created_user_ids)
-        _best_effort_delete_memberships(created_group_ids)
-        _best_effort_delete(UserGroup, created_group_ids)
-
-    request.addfinalizer(_cleanup)
-
-    def _make(grants: dict[str, list[User | None]]) -> dict[str, list[User]]:
-        out: dict[str, list[User]] = {}
-        for group_name, slots in grants.items():
-            group = (
-                db_session.query(UserGroup)
-                .filter(UserGroup.name == group_name)
-                .one_or_none()
-            )
-            if group is None:
-                group = UserGroup(
-                    name=group_name,
-                    is_up_to_date=True,
-                    is_up_for_deletion=False,
-                    is_default=False,
-                )
-                db_session.add(group)
-                db_session.commit()
-                db_session.refresh(group)
-                created_group_ids.append(group.id)
-
-            created: list[User] = []
-            for existing_user in slots:
-                if existing_user is not None:
-                    user = existing_user
-                else:
-                    password = password_helper.generate()
-                    user = User(
-                        id=uuid4(),
-                        email=f"granted_{uuid4().hex[:8]}@example.com",
-                        hashed_password=password_helper.hash(password),
-                        is_active=True,
-                        is_superuser=False,
-                        is_verified=True,
-                        role=UserRole.EXT_PERM_USER,
-                        account_type=AccountType.EXT_PERM_USER,
-                    )
-                    db_session.add(user)
-                    db_session.commit()
-                    db_session.refresh(user)
-                    created_user_ids.append(user.id)
-
-                # One RUNNING sandbox per user.
-                sandbox_row = create_sandbox__no_commit(
-                    db_session=db_session, user_id=user.id
-                )
-                update_sandbox_status__no_commit(
-                    db_session, sandbox_row.id, SandboxStatus.RUNNING
-                )
-
-                membership = User__UserGroup(
-                    user_id=user.id,
-                    user_group_id=group.id,
-                    is_curator=False,
-                )
-                db_session.add(membership)
-
-                created.append(user)
-
-            db_session.commit()
-            out[group_name] = created
-        return out
-
-    return _make
-
-
 def _build_zip(files: dict[str, bytes | str]) -> bytes:
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
@@ -425,15 +304,6 @@ def _build_zip(files: dict[str, bytes | str]) -> bytes:
             data = content.encode("utf-8") if isinstance(content, str) else content
             zf.writestr(path, data)
     return buf.getvalue()
-
-
-@pytest.fixture(scope="function")
-def seeded_bundle() -> Callable[[dict[str, bytes | str]], bytes]:
-    """Pure utility: pack a dict of paths → contents into a zip bundle.
-
-    Returns the bytes; the caller decides where to put them.
-    """
-    return _build_zip
 
 
 @pytest.fixture(scope="function")

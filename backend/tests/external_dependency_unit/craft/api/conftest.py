@@ -23,46 +23,38 @@ wipe a developer's DB).
 
 from __future__ import annotations
 
-import os
+from collections.abc import Generator
+from datetime import datetime
+from datetime import timezone
+from unittest.mock import patch
+from uuid import UUID
+from uuid import uuid4
 
-# Mirror the integration conftest: enable mock_llm_response paths and any other
-# behaviour gated on integration mode. Must be set before any onyx.* import that
-# reads it at module load.
-os.environ.setdefault("INTEGRATION_TESTS_MODE", "true")
-
-from collections.abc import Generator  # noqa: E402
-from datetime import datetime  # noqa: E402
-from datetime import timezone  # noqa: E402
-from unittest.mock import patch  # noqa: E402
-from uuid import UUID  # noqa: E402
-from uuid import uuid4  # noqa: E402
-
-import pytest  # noqa: E402
-from fastapi.testclient import TestClient  # noqa: E402
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import text
 
 # Import onyx.main before the versioned dispatcher resolves get_application (see
 # the integration conftest for the recursion this avoids).
-import onyx.main  # noqa: E402, F401
-from onyx.auth.schemas import UserRole  # noqa: E402
-from onyx.db.engine.sql_engine import SqlEngine  # noqa: E402
-from onyx.db.enums import SandboxStatus  # noqa: E402
-from onyx.server.features.build.sandbox import factory  # noqa: E402
-from onyx.server.features.build.sandbox.models import SandboxInfo  # noqa: E402
-from onyx.utils.variable_functionality import (  # noqa: E402
-    fetch_versioned_implementation,
-)
-from tests.common.craft.stubs import StubSandboxManager  # noqa: E402
-from tests.integration.common_utils import http_client  # noqa: E402
-from tests.integration.common_utils.constants import ADMIN_USER_NAME  # noqa: E402
-from tests.integration.common_utils.managers.build_session import (  # noqa: E402
-    BuildSessionManager,
-)
-from tests.integration.common_utils.managers.llm_provider import (  # noqa: E402
-    LLMProviderManager,
-)
-from tests.integration.common_utils.managers.user import UserManager  # noqa: E402
-from tests.integration.common_utils.test_models import DATestLLMProvider  # noqa: E402
-from tests.integration.common_utils.test_models import DATestUser  # noqa: E402
+import onyx.main  # noqa: F401
+from onyx.auth.schemas import UserRole
+from onyx.db.engine.sql_engine import get_session_with_current_tenant
+from onyx.db.engine.sql_engine import SqlEngine
+from onyx.db.enums import SandboxStatus
+from onyx.db.models import User
+from onyx.server.features.build.sandbox import factory
+from onyx.server.features.build.sandbox.models import SandboxInfo
+from onyx.utils.variable_functionality import fetch_versioned_implementation
+from shared_configs.configs import POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE
+from shared_configs.contextvars import CURRENT_TENANT_ID_CONTEXTVAR
+from tests.common.craft.stubs import StubSandboxManager
+from tests.integration.common_utils import http_client
+from tests.integration.common_utils.constants import ADMIN_USER_NAME
+from tests.integration.common_utils.managers.build_session import BuildSessionManager
+from tests.integration.common_utils.managers.llm_provider import LLMProviderManager
+from tests.integration.common_utils.managers.user import UserManager
+from tests.integration.common_utils.test_models import DATestLLMProvider
+from tests.integration.common_utils.test_models import DATestUser
 
 BASIC_USER_NAME = "basic_user"
 
@@ -178,9 +170,36 @@ def _stub_sandbox_manager(
 # ---------------------------------------------------------------------------
 
 
-@pytest.fixture
+def _best_effort_delete_user(user_id: str) -> None:
+    """Delete a user row on a fresh tenant session, swallowing errors.
+
+    Deleting the user cascades its build sessions/sandboxes. For fixture
+    teardown only: a failed delete must not fail the test (at worst the row
+    leaks into a local dev DB).
+    """
+    try:
+        token = CURRENT_TENANT_ID_CONTEXTVAR.set(POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE)
+        try:
+            with get_session_with_current_tenant() as session:
+                session.execute(text("SET lock_timeout = '10s'"))
+                row = session.get(User, UUID(user_id))
+                if row is not None:
+                    session.delete(row)
+                session.commit()
+        finally:
+            CURRENT_TENANT_ID_CONTEXTVAR.reset(token)
+    except Exception:
+        pass
+
+
+@pytest.fixture(scope="session")
 def admin_user() -> DATestUser:
     """The first user registered against the freshly-migrated DB lands as admin.
+
+    Session-scoped: ``UserManager.create`` does ``/auth/register`` +
+    ``raise_for_status`` with no create-or-login fallback, and the EDU lane has
+    no ``reset_all``, so registering the deterministic ``admin_user`` email more
+    than once would 400. Created once and reused across the whole session.
 
     Unlike the integration fixture we never fall back to ``reset_all`` — the EDU
     lane runs against a freshly-migrated empty DB, so the first registration is
@@ -195,35 +214,46 @@ def admin_user() -> DATestUser:
     return user
 
 
-@pytest.fixture
+@pytest.fixture(scope="session")
 def basic_user(
     # Ensure the admin exists first so this new user lands as BASIC.
     admin_user: DATestUser,  # noqa: ARG001
 ) -> DATestUser:
+    """Session-scoped for the same idempotency reason as ``admin_user`` — the
+    deterministic ``basic_user`` email can only be registered once per session.
+    """
     user = UserManager.create(name=BASIC_USER_NAME)
     if user.role != UserRole.BASIC:
         raise RuntimeError(f"Created user {BASIC_USER_NAME} does not have BASIC role")
     return user
 
 
-@pytest.fixture
+@pytest.fixture(scope="session")
 def llm_provider(admin_user: DATestUser) -> DATestLLMProvider:
+    """Session-scoped: depends on the session-scoped ``admin_user`` and only
+    needs to provision a default provider once."""
     return LLMProviderManager.create(user_performing_action=admin_user)
 
 
 @pytest.fixture
 def shared_session(
     llm_provider: object,  # noqa: ARG001 — ensures a default LLM provider (and admin) exist
-) -> tuple[DATestUser, UUID]:
+) -> Generator[tuple[DATestUser, UUID], None, None]:
     """A single created session owned by a dedicated user, for read-only /
     validation / ownership / offline-proxy checks.
 
     Provisioning is instant under the stub, so this is created fresh per test.
-    Owned by a per-test user isolated from ``admin_user`` / ``basic_user`` so a
-    sibling create/delete can't disturb it. ``llm_provider`` transitively
-    guarantees an admin exists, so the created user lands as a non-admin basic
-    account.
+    Owned by a per-test user (a randomized email, so registration is unique each
+    time) isolated from ``admin_user`` / ``basic_user`` so a sibling
+    create/delete can't disturb it. ``llm_provider`` transitively guarantees an
+    admin exists, so the created user lands as a non-admin basic account.
+
+    Function-scoped while depending on the now session-scoped ``llm_provider``
+    is allowed by pytest (narrower may depend on wider). The owner is
+    best-effort-deleted on teardown (cascading its session) so per-test users
+    don't accumulate.
     """
     owner = UserManager.create(name=f"craft-api-shared-{uuid4().hex[:8]}")
     body = BuildSessionManager.create(owner)
-    return owner, UUID(body["id"])
+    yield owner, UUID(body["id"])
+    _best_effort_delete_user(owner.id)

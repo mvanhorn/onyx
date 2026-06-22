@@ -68,13 +68,15 @@ def test_one_failing_sandbox_does_not_abort_push_to_others(
         # Must not raise even though one sandbox errors.
         push_skills_for_users({user_a.id, user_b.id, user_c.id}, db_session)
 
-    # All three sandboxes were attempted (one failed, two succeeded).
-    assert stub.write_files_to_sandbox_count == 3
-
-    # A partial-failure WARNING was emitted (push.py's aggregate line or
-    # base.py's push_to_sandboxes warning).
-    warning_records = [r for r in caplog.records if r.levelno == logging.WARNING]
-    assert any(
-        "fail" in r.getMessage().lower() or "partial" in r.getMessage().lower()
-        for r in warning_records
-    ), f"Expected a partial-failure warning; got: {warning_records!r}"
+    # Assert on the deterministic aggregate semantics rather than the raw
+    # ``write_files_to_sandbox_count`` side-effect: that counter is bumped from
+    # three concurrent ThreadPoolExecutor workers (push_to_sandboxes), so an
+    # exact-count read of a plain int is racy. ``push_to_sandboxes`` derives its
+    # "N/M targets failed" warning from the aggregated PushResult, which is
+    # race-free. One of three sandboxes fails -> "1/3 targets failed".
+    warning_messages = [
+        r.getMessage() for r in caplog.records if r.levelno == logging.WARNING
+    ]
+    assert any("1/3 targets failed" in m for m in warning_messages), (
+        f"Expected a '1/3 targets failed' partial-failure warning; got: {warning_messages!r}"
+    )

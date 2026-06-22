@@ -124,8 +124,10 @@ class TestUserLibraryFileset:
         stub_sandbox_manager: StubSandboxManager,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        # One sandbox per user (sandbox.user_id is unique); dormant-skip is
-        # covered by test_skill_push::test_push_skips_dormant_sandboxes.
+        # One sandbox per user (sandbox.user_id is unique); skipping non-running
+        # sandboxes is covered by the k8s lane's
+        # test_skill_push::test_push_skips_sleeping_sandboxes /
+        # test_push_skips_terminated_sandboxes.
         running = sandbox(user=test_user, status=SandboxStatus.RUNNING)
         _seed_file(db_session, test_user, "active.txt", b"active")
         stub_sandbox_manager.write_files_to_sandbox_silent = True

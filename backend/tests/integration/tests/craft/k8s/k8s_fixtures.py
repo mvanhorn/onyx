@@ -36,6 +36,7 @@ from onyx.db.models import Sandbox
 from onyx.db.models import User
 from onyx.db.models import User__UserGroup
 from onyx.server.features.build.configs import SANDBOX_NAMESPACE
+from onyx.server.features.build.configs import SANDBOX_PROXY_PORT
 from onyx.server.features.build.db.user_library import delete_user_file
 from onyx.server.features.build.db.user_library import list_user_files
 from onyx.server.features.build.sandbox.kubernetes.kubernetes_sandbox_manager import (
@@ -121,7 +122,10 @@ def _sandbox_push_key(
 
 @dataclass(frozen=True)
 class WorkspaceProxy:
-    """``Path``-shaped proxy for a sandbox pod's ``/workspace/<sandbox_id>``.
+    """``Path``-shaped proxy for a sandbox pod's ``/workspace`` root.
+
+    Paths are pod-scoped and rooted at ``/workspace`` (not sandbox-id-scoped):
+    ``/workspace/managed`` and ``/workspace/sessions`` are shared per-pod.
 
     Implements the subset of ``pathlib.Path`` used by Craft tests:
     ``/``, ``exists``, ``is_file``, ``is_symlink``, ``resolve``, ``read_bytes``,
@@ -132,15 +136,8 @@ class WorkspaceProxy:
 
     _k8s_client: "k8s_client_module.CoreV1Api"
     _pod_name: str
-    _sandbox_id: UUID
     _rel_parts: tuple[str, ...] = field(default_factory=tuple)
 
-    # The "absolute path" inside the pod that this proxy represents. We use
-    # ``/workspace`` (the per-pod root) + sandbox-id segment so the production
-    # path layout (``managed/skills/...``, ``sessions/<id>/...``) matches what
-    # the tests already write. Note: in the k8s manager, ``/workspace/managed``
-    # and ``/workspace/sessions`` are pod-scoped, NOT sandbox-id-scoped, so we
-    # drop the sandbox_id prefix unlike the old local layout.
     @property
     def _abs_posix(self) -> str:
         return (
@@ -162,7 +159,6 @@ class WorkspaceProxy:
         return WorkspaceProxy(
             _k8s_client=self._k8s_client,
             _pod_name=self._pod_name,
-            _sandbox_id=self._sandbox_id,
             _rel_parts=new_parts,
         )
 
@@ -227,7 +223,6 @@ class WorkspaceProxy:
         return WorkspaceProxy(
             _k8s_client=self._k8s_client,
             _pod_name=self._pod_name,
-            _sandbox_id=self._sandbox_id,
             _rel_parts=parts,
         )
 
@@ -269,7 +264,6 @@ class WorkspaceProxy:
                 WorkspaceProxy(
                     _k8s_client=self._k8s_client,
                     _pod_name=self._pod_name,
-                    _sandbox_id=self._sandbox_id,
                     _rel_parts=parts,
                 )
             )
@@ -318,7 +312,6 @@ class SandboxHandle:
         return WorkspaceProxy(
             _k8s_client=self._k8s_client,
             _pod_name=self.manager._get_pod_name(self.sandbox_id),
-            _sandbox_id=self.sandbox_id,
         )
 
     def provision_api_user(
@@ -339,7 +332,6 @@ class SandboxHandle:
         return WorkspaceProxy(
             _k8s_client=self._k8s_client,
             _pod_name=self.manager._get_pod_name(sandbox_id),
-            _sandbox_id=sandbox_id,
         )
 
     def provision_api_users(
@@ -389,7 +381,9 @@ def cleanup_api_user_sandbox_rows(user_id: UUID) -> None:
                 .all()
             ):
                 session.delete(row)
-            for row in session.query(Credential).filter(Credential.user_id == user_id):
+            for row in (
+                session.query(Credential).filter(Credential.user_id == user_id).all()
+            ):
                 session.delete(row)
             for row in session.query(Sandbox).filter(Sandbox.user_id == user_id).all():
                 session.delete(row)
@@ -738,7 +732,7 @@ def pod_exec_async(
         body_arg = ""
     # Override the ambient proxy with the session id as basic-auth userinfo.
     proxy_arg = (
-        f" -x {json.dumps(f'http://{proxy_session_id}@sandbox-proxy:8080')}"
+        f" -x {json.dumps(f'http://{proxy_session_id}@sandbox-proxy:{SANDBOX_PROXY_PORT}')}"
         if proxy_session_id is not None
         else ""
     )
@@ -761,7 +755,7 @@ def wait_for_pod_deletion(
     namespace: str = SANDBOX_NAMESPACE,
     max_attempts: int = 30,
 ) -> None:
-    """Wait until the pod is fully gone (404) or in a terminating state."""
+    """Wait until the pod is fully gone (read returns 404)."""
     from kubernetes.client.rest import ApiException
 
     for _ in range(max_attempts):

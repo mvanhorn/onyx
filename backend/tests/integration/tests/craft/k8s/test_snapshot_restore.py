@@ -59,8 +59,8 @@ pytestmark = pytest.mark.skipif(
 # Snapshot-specific helpers
 #
 # Generic K8s helpers (``pod_exec``, ``wait_for_pod_deletion``, ``k8s_client``
-# fixture) live in conftest.py per Part V.1. What remains here is
-# snapshot/FileStore plumbing plus the live-pod fixture that wires them up.
+# fixture) live in ``k8s_fixtures.py``. What remains here is snapshot/FileStore
+# plumbing used by the tests below.
 # ---------------------------------------------------------------------------
 
 
@@ -137,7 +137,7 @@ def _list_archive_members(tar_path: Path) -> list[str]:
 
 
 # ---------------------------------------------------------------------------
-# Fixtures: k8s_manager, pool_session, and live_pod are provided by conftest.py.
+# Fixtures: k8s_manager, pool_session, and live_pod are provided by k8s_fixtures.
 # Tests use ``pool_session`` to share the module pod; ``live_pod`` is
 # reserved for the termination test and the traversal-defence test (where
 # isolation matters if the defence ever regresses). Snapshot FileStore cleanup
@@ -346,7 +346,7 @@ def test_restore_re_pushes_skills(
         )
 
         k8s_manager.cleanup_session_workspace(sandbox_id, session_id)
-        response = BuildSessionManager.restore_session(handle.api_user, session_id)
+        response = BuildSessionManager.restore(handle.api_user, session_id)
         assert response["session_loaded_in_sandbox"] is True
 
         listing = pod_exec(

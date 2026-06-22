@@ -114,9 +114,12 @@ jobs:
   craft-k8s-tests:
     needs: changes
     if: needs.changes.outputs.craft_k8s == 'true'
+    # spot=false: this is the longest lane (~40min, full kind cluster); on-demand
+    # avoids mid-run spot reclamation. Matches the compose lane.
     runs-on:
       - runs-on
       - runner=4cpu-linux-x64
+      - spot=false
       - volume=100gb
       - ${{ format('run-id={0}-craft-k8s-tests', github.run_id) }}
       - extras=s3-cache

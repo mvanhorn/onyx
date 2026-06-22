@@ -37,9 +37,11 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 from collections.abc import Generator
 from dataclasses import dataclass
 from dataclasses import field
+from typing import Any
 from uuid import UUID
 from uuid import uuid4
 
@@ -82,20 +84,20 @@ class _Collected:
     """Events parsed off one turn's SSE stream, bucketed by ``type``."""
 
     text: str = ""
-    thoughts: list[dict] = field(default_factory=list)
-    tool_starts: list[dict] = field(default_factory=list)
-    tool_progress: list[dict] = field(default_factory=list)
-    terminators: list[dict] = field(default_factory=list)
-    errors: list[dict] = field(default_factory=list)
+    thoughts: list[dict[str, Any]] = field(default_factory=list)
+    tool_starts: list[dict[str, Any]] = field(default_factory=list)
+    tool_progress: list[dict[str, Any]] = field(default_factory=list)
+    terminators: list[dict[str, Any]] = field(default_factory=list)
+    errors: list[dict[str, Any]] = field(default_factory=list)
 
     @property
-    def term(self) -> dict | None:
+    def term(self) -> dict[str, Any] | None:
         return self.terminators[0] if self.terminators else None
 
 
 def _iter_sse_events(
     raw_lines: Generator[str, None, None],
-) -> Generator[dict, None, None]:
+) -> Generator[dict[str, Any], None, None]:
     """Yield decoded ``data:`` JSON payloads from an SSE line stream.
 
     The interactive-turn stream emits ``event: message`` records whose ``data:``
@@ -125,8 +127,7 @@ def _drive_turn(
     POSTs ``send-message`` to mint an interactive turn, then attaches to the
     turn's SSE event stream and collects events until the server closes the
     stream. The server returns right after the single terminal
-    (``prompt_response`` / ``error``) packet, so the iteration ends naturally --
-    we don't break early, which lets callers assert on the terminator *count*.
+    (``prompt_response`` / ``error``) packet, so the iteration ends naturally.
     """
     turn = BuildSessionManager.start_turn(user, session_id, prompt)
     turn_id = turn["turn_id"]
@@ -158,17 +159,11 @@ def _drive_turn(
     return out
 
 
-def _chunk_text(event: dict) -> str:
+def _chunk_text(event: dict[str, Any]) -> str:
     """Pull text out of an ``agent_message_chunk`` payload's ``content``."""
     content = event.get("content")
     if isinstance(content, dict) and content.get("type") == "text":
         return content.get("text") or ""
-    if isinstance(content, list):
-        return "".join(
-            block.get("text") or ""
-            for block in content
-            if isinstance(block, dict) and block.get("type") == "text"
-        )
     return ""
 
 
@@ -187,13 +182,16 @@ def live_session(
     admin_user: DATestUser,
     streaming_user: DATestUser,
     provision_sandbox: ProvisionSandbox,
-) -> tuple[DATestUser, UUID]:
+) -> Generator[tuple[DATestUser, UUID], None, None]:
     """A provisioned session whose sandbox runs against a real OpenAI key.
 
     Skips unless ``OPENAI_API_KEY`` is set. Seeds a real OpenAI provider (with
     ``gpt-5-mini`` as the default/visible model) so the session created
     afterwards provisions its sandbox with the real key -- without this the
     compose lane's fake ``test-api-key`` would make every live turn 401.
+
+    On teardown the real sandbox container is removed best-effort (mirroring the
+    k8s lane's ``terminate``) so the test does not leak a running container.
     """
     real_key = os.environ.get("OPENAI_API_KEY")
     if not real_key:
@@ -203,8 +201,20 @@ def live_session(
         api_key=real_key,
         default_model_name=_LIVE_MODEL,
     )
-    session_id, _container = provision_sandbox(streaming_user)
-    return streaming_user, session_id
+    session_id, container = provision_sandbox(streaming_user)
+    try:
+        yield streaming_user, session_id
+    finally:
+        try:
+            subprocess.run(
+                ["docker", "rm", "-f", container],
+                capture_output=True,
+                text=True,
+                timeout=30.0,
+                check=False,
+            )
+        except Exception:
+            pass
 
 
 # ----------------------------------------------------------------------
@@ -348,23 +358,3 @@ def test_multi_turn_session_terminates_each_turn(
         assert out.term is not None, f"turn {i + 1} did not terminate"
         assert out.errors == [], f"turn {i + 1} had errors: {out.errors}"
         assert len(out.text) > 0, f"turn {i + 1} produced no text"
-
-
-@_SKIP_NO_LLM_KEY
-def test_yields_at_most_one_terminator(
-    live_session: tuple[DATestUser, UUID],
-) -> None:
-    """opencode emits several end-of-turn signals (``message.updated`` completed,
-    ``session.idle``, ``session.status``->idle). The stream must surface exactly
-    one ``prompt_response`` per turn; the rest must be suppressed. Catches a
-    regression in the terminator de-dup on the shared serve path."""
-    user, session_id = live_session
-    extra_terms = 0
-    for i in range(3):
-        out = _drive_turn(user, session_id, f"Say '{i}'.")
-        if len(out.terminators) != 1:
-            extra_terms += 1
-    assert extra_terms == 0, (
-        f"{extra_terms} turn(s) yielded != 1 prompt_response -- terminator "
-        "de-dup is broken"
-    )

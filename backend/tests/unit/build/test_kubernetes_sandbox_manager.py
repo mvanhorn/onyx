@@ -39,7 +39,9 @@ def test_pod_name_uses_full_uuid_not_first_8_chars() -> None:
 def test_pod_name_stays_within_dns_label_limit() -> None:
     manager = KubernetesSandboxManager.__new__(KubernetesSandboxManager)
 
-    # All-f UUID is the worst case for length / character set.
+    # The name length is constant (``_get_pod_name`` truncates to the first 8
+    # hex chars); this all-f UUID just exercises the full alphanumeric range so
+    # the lowercase / DNS-label character-set assertions below are meaningful.
     pod_name = manager._get_pod_name(UUID("ffffffff-ffff-ffff-ffff-ffffffffffff"))
 
     assert len(pod_name) + len(_LONGEST_SUFFIX) <= _DNS_LABEL_MAX

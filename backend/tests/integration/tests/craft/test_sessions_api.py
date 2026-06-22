@@ -6,7 +6,7 @@ using the :class:`BuildSessionManager` HTTP wrapper. They are kept in the
 compose lane because they assert behavior that needs a real provisioned
 sandbox (the actual sandbox shape in the create response, the live webapp
 proxy, and the per-sandbox restore lock). The HTTP-contract assertions that
-don't need a real sandbox live in ``tests/integration/tests/craft_api``.
+don't need a real sandbox live in ``tests/external_dependency_unit/craft/api``.
 """
 
 from __future__ import annotations

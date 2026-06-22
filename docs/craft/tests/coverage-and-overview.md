@@ -69,7 +69,7 @@ Craft is Onyx's sandboxed build environment — per-user pods running an AI agen
 | Ext-dep tests (real DB, no k8s cluster) | `backend/tests/external_dependency_unit/craft/` |
 | Integration tests (real HTTP) | `backend/tests/integration/tests/craft/` and `backend/tests/integration/tests/skills/` |
 | Craft k8s integration tests (Helm-installed kind cluster with real API/web/Celery/backing services/sandbox pods) | `backend/tests/integration/tests/craft/k8s/` |
-| EDU DB/stub fixtures | `backend/tests/external_dependency_unit/craft/fixtures.py` |
+| EDU DB/stub fixtures | `backend/tests/external_dependency_unit/craft/conftest.py` |
 | k8s fixtures/helpers | `backend/tests/integration/tests/craft/k8s/k8s_fixtures.py` |
 | Shared stub sandbox manager | `backend/tests/common/craft/stubs.py` |
 | EDU DB row helpers | `backend/tests/external_dependency_unit/craft/db_helpers.py` |

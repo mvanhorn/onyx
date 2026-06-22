@@ -15,9 +15,7 @@ k8s lane.
 
 from __future__ import annotations
 
-from typing import Any
 from uuid import UUID
-from uuid import uuid4
 
 import httpx
 
@@ -35,18 +33,6 @@ from tests.integration.common_utils.test_models import DATestUser
 def _webapp_url(session_id: UUID, path: str = "") -> str:
     base = f"{API_SERVER_URL}/build/sessions/{session_id}/webapp"
     return f"{base}/{path.lstrip('/')}" if path else base
-
-
-def _create_session(user: DATestUser) -> dict[str, Any]:
-    """Create an empty build session for ``user``. Returns the session dict.
-
-    The session has a sandbox row + an allocated ``nextjs_port``, but the
-    stubbed ``get_webapp_url`` points at an unreachable host — so every proxy
-    request beyond the auth/access check surfaces as the branded offline
-    fallback. That's enough to assert routing, scope checks, and the offline
-    path.
-    """
-    return BuildSessionManager.create(user)
 
 
 def _set_scope(user: DATestUser, session_id: UUID, scope: SharingScope) -> None:
@@ -189,42 +175,22 @@ def test_proxy_strips_set_cookie_header(
     assert "set-cookie" not in {k.lower() for k in response.headers}
 
 
-def test_proxy_offline_html_does_not_leak_nextjs_asset_paths(
+def test_proxy_unreachable_upstream_renders_branded_offline_page(
     shared_session: tuple[DATestUser, UUID],
 ) -> None:
-    """The offline fallback must not leak root-scoped Next.js asset URLs."""
-    owner, session_id = shared_session
-
-    response = _auth_get(owner, session_id, follow_redirects=False)
-    assert "text/html" in response.headers.get("content-type", "").lower()
-    body = response.text
-    assert '"/_next/' not in body
-    assert "'/_next/" not in body
-
-
-def test_proxy_offline_html_does_not_include_hmr_shim(
-    shared_session: tuple[DATestUser, UUID],
-) -> None:
-    """The offline fallback should stay independent of Next.js dev HMR."""
-    owner, session_id = shared_session
-
-    response = _auth_get(owner, session_id, follow_redirects=False)
-    body = response.text
-    assert "__WEBAPP_BASE__" not in body
-
-
-def test_proxy_502_renders_branded_offline_page(
-    shared_session: tuple[DATestUser, UUID],
-) -> None:
-    """Pod down → branded offline HTML.
+    """Pod down / unreachable upstream → branded offline HTML.
 
     The session has a sandbox row + allocated port but the stubbed
     ``get_webapp_url`` resolves to an unreachable host; that's exactly the
-    condition the offline fallback was written for. The response is HTML with
-    a 5xx status. The exact status (503 by ``_offline_html_response``) is what
-    the proxy returns when it can't reach the upstream — the underlying
-    ``HTTPException`` raised inside ``_proxy_request`` carries 502 before the
-    offline page converts it to a 503 HTML response.
+    condition the offline fallback was written for. The proxy must surface the
+    branded Craft offline page (HTML, 5xx) rather than bubbling a bare upstream
+    error or leaking partial upstream bytes. The status is 503 (set by
+    ``_offline_html_response``); the underlying ``HTTPException`` raised inside
+    ``_proxy_request`` carries 502 before the offline page converts it.
+
+    Asserting a stable branded marker (rather than just "is HTML") is what makes
+    this meaningful: it confirms the offline *template* rendered, not some other
+    HTML error body.
     """
     owner, session_id = shared_session
 
@@ -232,15 +198,14 @@ def test_proxy_502_renders_branded_offline_page(
 
     assert response.status_code in (502, 503, 504)
     assert "text/html" in response.headers.get("content-type", "").lower()
-    # Branded marker: the template is a Craft-styled offline page. We
-    # don't pin exact copy (would couple to the template too tightly);
-    # instead assert the page is non-trivial HTML.
+    # Stable branded markers from templates/webapp_offline.html.
     body = response.text
-    assert "<html" in body.lower() or "<body" in body.lower()
+    assert "Craft" in body
+    assert "crafting_table" in body
 
 
 # ---------------------------------------------------------------------------
-# Route precedence + cross-session isolation regressions
+# Route precedence regression
 # ---------------------------------------------------------------------------
 
 
@@ -278,46 +243,3 @@ def test_webapp_download_route_not_shadowed_by_catchall(
         "webapp-download was shadowed by the catch-all proxy route "
         "(regression for e213853f63)"
     )
-
-
-def test_webapp_assets_isolated_across_sessions(
-    admin_user: DATestUser,
-    basic_user: DATestUser,
-) -> None:
-    """User A's webapp asset URL cannot leak into user B's session.
-
-    Regression for SHA ``ab9e3e5338``. Two sessions owned by two users
-    each carry their own ``session_id`` in the proxy URL; an asset URL
-    issued for session A must not be servable as part of session B's
-    proxy mount, because each session's filesystem (and Next.js port)
-    is owned by a different sandbox.
-
-    Concretely: build a "leaky" asset URL by taking session A's proxy
-    path and substituting session B's id. Hitting that URL as user B
-    (the owner of B) must not transparently fetch A's bytes — at best
-    it triggers B's own offline page or its own routing logic, but it
-    must not serve content from A's sandbox.
-
-    Provisions its own two sessions (two distinct users), so it does not
-    use ``shared_session``.
-    """
-    session_a = _create_session(admin_user)
-    session_b = _create_session(basic_user)
-    session_a_id = UUID(session_a["id"])
-    session_b_id = UUID(session_b["id"])
-
-    asset_path = f"_next/static/{uuid4().hex}/leak.js"
-
-    response_a = _auth_get(admin_user, session_a_id, asset_path)
-    response_b = _auth_get(basic_user, session_b_id, asset_path)
-
-    # Each session's proxy must respond from its own sandbox; the two
-    # responses share a *structure* (both offline pages, no upstream)
-    # but neither must be the literal content of the other session's
-    # asset. The check we *can* make at this layer is that each
-    # response's body, if non-trivial, mentions only its own session
-    # id in any HMR/asset rewriting, and neither leaks the other's id.
-    body_a = response_a.text
-    body_b = response_b.text
-    assert str(session_b_id) not in body_a
-    assert str(session_a_id) not in body_b

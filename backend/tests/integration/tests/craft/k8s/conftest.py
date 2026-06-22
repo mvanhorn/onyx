@@ -113,7 +113,7 @@ def _create_or_login_seed_admin() -> DATestUser:
 
 
 @pytest.fixture(scope="session", autouse=True)
-def _module_reset_and_seed(  # noqa: ARG001
+def _session_seed_admin(  # noqa: ARG001
     _test_client: httpx.Client,
 ) -> Generator[DATestUser, None, None]:
     """Seed through the deployed API without resetting the live cluster DB."""
@@ -132,5 +132,5 @@ def _module_reset_and_seed(  # noqa: ARG001
 
 
 @pytest.fixture(scope="session")
-def k8s_admin_user(_module_reset_and_seed: DATestUser) -> DATestUser:
-    return _module_reset_and_seed
+def k8s_admin_user(_session_seed_admin: DATestUser) -> DATestUser:
+    return _session_seed_admin

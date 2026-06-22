@@ -1,9 +1,9 @@
 """Session lifecycle tests (HTTP contract half).
 
 These tests exercise the FE-visible session HTTP API at ``/build/sessions``.
-They run in the standard integration matrix against the in-process
-``TestClient`` with a stubbed sandbox manager (see ``conftest.py``), so session
-create/delete provision instantly without a real container.
+They live in the ``external_dependency_unit/craft/api`` lane and run against the
+in-process ``TestClient`` with a stubbed sandbox manager (see ``conftest.py``),
+so session create/delete provision instantly without a real container.
 """
 
 from __future__ import annotations

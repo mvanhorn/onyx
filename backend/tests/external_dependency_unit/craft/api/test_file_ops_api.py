@@ -13,6 +13,8 @@ from __future__ import annotations
 
 from uuid import UUID
 
+from onyx.server.features.build.sandbox.models import FilesystemEntry
+from tests.common.craft.stubs import StubSandboxManager
 from tests.integration.common_utils.constants import API_SERVER_URL
 from tests.integration.common_utils.http_client import client
 from tests.integration.common_utils.managers.build_session import BuildSessionManager
@@ -61,33 +63,51 @@ def test_download_artifact_hides_opencode_json(
 
 def test_list_directory_filters_hidden_entries(
     shared_session: tuple[DATestUser, UUID],
+    _stub_sandbox_manager: StubSandboxManager,
 ) -> None:
     """``opencode.json``, ``.env`` and other HIDDEN_PATTERNS entries are never
     surfaced by the list endpoint.
 
-    The upload API blocks creation of dotted/system files (sanitiser strips
-    the leading dot, and ``.env`` is on the BLOCKED list at the filename
-    level via the SAFE_FILENAME_PATTERN). We rely on the actual hidden
-    filters baked into the manager — we just assert that no listing ever
-    returns the forbidden names.
+    The hidden filter lives in ``SessionManager.list_directory`` (it drops
+    HIDDEN_PATTERNS names and any dotfile from the raw sandbox listing). We
+    drive the raw listing directly via the stub so the filter is actually
+    exercised: seed a mix of hidden and visible entries, then assert only the
+    visible ones survive.
     """
     owner, session_id = shared_session
-    # Seed a couple of normal files so the listing isn't trivially empty.
-    BuildSessionManager.upload_file(
-        owner, session_id, filename="alpha.txt", content=b"a"
-    )
-    BuildSessionManager.upload_file(
-        owner, session_id, filename="beta.txt", content=b"b"
-    )
+
+    def _entry(name: str, is_directory: bool = False) -> FilesystemEntry:
+        return FilesystemEntry(
+            name=name,
+            path=name,
+            is_directory=is_directory,
+            size=None if is_directory else 1,
+        )
+
+    hidden = {".venv", ".git", "node_modules", ".DS_Store", "opencode.json", ".env"}
+    visible = {"alpha.txt", "beta.txt", "src"}
+    _stub_sandbox_manager.list_directory_returns = [
+        _entry(".venv", is_directory=True),
+        _entry(".git", is_directory=True),
+        _entry("node_modules", is_directory=True),
+        _entry(".DS_Store"),
+        _entry("opencode.json"),
+        _entry(".env"),
+        _entry("alpha.txt"),
+        _entry("beta.txt"),
+        _entry("src", is_directory=True),
+    ]
 
     listing = BuildSessionManager.list_files(owner, session_id)
     entries = listing.get("entries", [])
     names = {entry["name"] for entry in entries}
 
-    forbidden = {".venv", ".git", "node_modules", ".DS_Store", "opencode.json", ".env"}
-    assert names.isdisjoint(forbidden), (
-        f"Listing returned hidden entries: {names & forbidden}"
+    assert names.isdisjoint(hidden), (
+        f"Listing returned hidden entries: {names & hidden}"
     )
+    # The filter must keep the non-hidden entries (proves it isn't just
+    # returning an empty list).
+    assert names == visible
 
 
 # ---------------------------------------------------------------------------

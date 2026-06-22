@@ -63,10 +63,14 @@ from tests.integration.tests.craft.k8s.k8s_fixtures import wait_for_proxy_redepl
 
 logger = setup_logger()
 
-pytestmark = pytest.mark.skipif(
-    SANDBOX_BACKEND != SandboxBackend.KUBERNETES,
-    reason="K8s tests require SANDBOX_BACKEND=kubernetes; run in the dedicated K8s CI job.",
-)
+pytestmark = [
+    pytest.mark.skipif(
+        SANDBOX_BACKEND != SandboxBackend.KUBERNETES,
+        reason="K8s tests require SANDBOX_BACKEND=kubernetes; run in the dedicated K8s CI job.",
+    ),
+    # Snapshot/restore the skill tables around each test (see k8s_db_fixtures).
+    pytest.mark.craft_skill_isolation,
+]
 
 # Label the helm chart attaches to the proxy Deployment + pods.
 _PROXY_COMPONENT_LABEL = "app.kubernetes.io/component=sandbox-proxy"
@@ -74,8 +78,8 @@ _PROXY_COMPONENT_LABEL = "app.kubernetes.io/component=sandbox-proxy"
 # Matches catalog action ``slack.messages.write``.
 _SLACK_POST_MESSAGE_URL = "https://slack.com/api/chat.postMessage"
 
-# Spec value for approval_cache.WAIT_TIMEOUT_S; pinned by
-# test_wait_timeout_constant_matches_spec.
+# Spec value for approval_cache.WAIT_TIMEOUT_S (pinned by the EDU suite); the
+# slow wait-timeout tests size their curl/poll windows off it.
 _WAIT_TIMEOUT_S_SPEC = 180
 
 
@@ -473,11 +477,6 @@ def test_expired_on_wait_timeout(
     refreshed = db_session.get(ActionApproval, pending.approval_id)
     assert refreshed is not None
     assert refreshed.decision == ApprovalDecision.EXPIRED
-
-
-def test_wait_timeout_constant_matches_spec() -> None:
-    """``approval_cache.WAIT_TIMEOUT_S`` must equal the value tests assume."""
-    assert approval_cache.WAIT_TIMEOUT_S == _WAIT_TIMEOUT_S_SPEC
 
 
 def test_sigterm_drain_unblocks_parked_request(

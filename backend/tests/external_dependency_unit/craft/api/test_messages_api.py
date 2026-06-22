@@ -2,9 +2,9 @@
 
 These tests exercise the HTTP boundary for the background-turn flow:
 ``POST /send-message`` starts work and returns turn metadata, while
-``GET /turns/{turn_id}/events`` is attach-only. They run in the standard
-integration matrix against the in-process app with a stubbed sandbox manager
-(see ``conftest.py``).
+``GET /turns/{turn_id}/events`` is attach-only. They live in the
+``external_dependency_unit/craft/api`` lane and run against the in-process app
+with a stubbed sandbox manager (see ``conftest.py``).
 
 The turn runner executes in a background thread. To keep the
 concurrent-turn-rejection assertion deterministic in-process, that test pins

@@ -46,10 +46,14 @@ from tests.integration.common_utils.test_models import DATestUserGroup
 from tests.integration.tests.craft.k8s.k8s_fixtures import SandboxHandle
 from tests.integration.tests.craft.k8s.k8s_fixtures import WorkspaceProxy
 
-pytestmark = pytest.mark.skipif(
-    SANDBOX_BACKEND != SandboxBackend.KUBERNETES,
-    reason="K8s tests require SANDBOX_BACKEND=kubernetes; run in the dedicated K8s CI job.",
-)
+pytestmark = [
+    pytest.mark.skipif(
+        SANDBOX_BACKEND != SandboxBackend.KUBERNETES,
+        reason="K8s tests require SANDBOX_BACKEND=kubernetes; run in the dedicated K8s CI job.",
+    ),
+    # Snapshot/restore the skill tables around each test (see k8s_db_fixtures).
+    pytest.mark.craft_skill_isolation,
+]
 
 
 def _skill_file_path(
@@ -168,17 +172,7 @@ def user_group_factory(
             UserGroupManager.delete(group, k8s_admin_user)
 
 
-# ---------------------------------------------------------------------------
-# Low-level DB row factories
-#
-# The four behaviours below drive the push pipeline directly
-# (``push_skill_to_affected_sandboxes`` / ``hydrate_sandbox_skills``) rather
-# than the admin API, because they need control the API does not expose:
-# non-RUNNING sandbox status, per-user connector visibility, and built-in
-# template exclusion. These small factories commit rows on the live cluster DB;
-# ``_isolate_skill_tables`` (k8s_db_fixtures) reclaims the skill tables, and the
-# created users/groups/cc_pairs are cleaned up by the test's own finalizers.
-# ---------------------------------------------------------------------------
+# Low-level DB row factories for TestSkillPushLowLevel.
 
 
 def _make_db_group(db_session: Session, name: str) -> UserGroup:

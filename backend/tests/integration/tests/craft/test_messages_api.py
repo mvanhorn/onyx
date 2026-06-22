@@ -4,7 +4,7 @@ Exercises the background-turn happy path end-to-end against a real Onyx
 deployment with a real sandbox: ``POST /send-message`` starts work, persists
 the user message, and is idempotent on ``client_request_id``. The pure
 HTTP-contract assertions (concurrent-turn rejection, cross-user 404,
-attach-without-active-turn) live in ``tests/integration/tests/craft_api``.
+attach-without-active-turn) live in ``tests/external_dependency_unit/craft/api``.
 """
 
 from __future__ import annotations
