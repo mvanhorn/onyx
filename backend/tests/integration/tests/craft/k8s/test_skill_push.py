@@ -11,12 +11,32 @@ import time
 import zipfile
 from collections.abc import Callable
 from collections.abc import Generator
+from pathlib import Path
+from uuid import UUID
 from uuid import uuid4
 
 import pytest
+from sqlalchemy.orm import Session
 
+from onyx.configs.constants import DocumentSource
+from onyx.db.enums import AccessType
+from onyx.db.enums import ConnectorCredentialPairStatus
+from onyx.db.enums import SandboxStatus
+from onyx.db.models import Connector
+from onyx.db.models import ConnectorCredentialPair
+from onyx.db.models import Credential
+from onyx.db.models import Sandbox
+from onyx.db.models import Skill
+from onyx.db.models import User
+from onyx.db.models import User__UserGroup
+from onyx.db.models import UserGroup
+from onyx.db.models import UserGroup__ConnectorCredentialPair
 from onyx.server.features.build.configs import SANDBOX_BACKEND
 from onyx.server.features.build.configs import SandboxBackend
+from onyx.skills import built_in as built_in_module
+from onyx.skills.built_in import BuiltInSkillDefinition
+from onyx.skills.push import hydrate_sandbox_skills
+from onyx.skills.push import push_skill_to_affected_sandboxes
 from tests.integration.common_utils.managers.skill import SkillManager
 from tests.integration.common_utils.managers.user import UserManager
 from tests.integration.common_utils.managers.user_group import UserGroupManager
@@ -146,6 +166,189 @@ def user_group_factory(
     finally:
         for group in reversed(groups):
             UserGroupManager.delete(group, k8s_admin_user)
+
+
+# ---------------------------------------------------------------------------
+# Low-level DB row factories
+#
+# The four behaviours below drive the push pipeline directly
+# (``push_skill_to_affected_sandboxes`` / ``hydrate_sandbox_skills``) rather
+# than the admin API, because they need control the API does not expose:
+# non-RUNNING sandbox status, per-user connector visibility, and built-in
+# template exclusion. These small factories commit rows on the live cluster DB;
+# ``_isolate_skill_tables`` (k8s_db_fixtures) reclaims the skill tables, and the
+# created users/groups/cc_pairs are cleaned up by the test's own finalizers.
+# ---------------------------------------------------------------------------
+
+
+def _make_db_group(db_session: Session, name: str) -> UserGroup:
+    group = UserGroup(name=name)
+    db_session.add(group)
+    db_session.flush()
+    return group
+
+
+def _add_user_to_group(db_session: Session, user: User, group: UserGroup) -> None:
+    db_session.add(User__UserGroup(user_id=user.id, user_group_id=group.id))
+    db_session.flush()
+
+
+def _make_private_cc_pair(
+    db_session: Session,
+    source: DocumentSource,
+    group: UserGroup,
+) -> ConnectorCredentialPair:
+    """A PRIVATE Connector/Credential/cc_pair trio visible only via ``group``."""
+    suffix = uuid4().hex[:6]
+    connector = Connector(
+        name=f"cs-{source.value}-{suffix}",
+        source=source,
+        input_type=None,
+        connector_specific_config={},
+    )
+    db_session.add(connector)
+    db_session.flush()
+    credential = Credential(credential_json={}, user_id=None, source=source)
+    db_session.add(credential)
+    db_session.flush()
+    cc_pair = ConnectorCredentialPair(
+        name=f"cs-cc-{suffix}",
+        connector_id=connector.id,
+        credential_id=credential.id,
+        status=ConnectorCredentialPairStatus.ACTIVE,
+        access_type=AccessType.PRIVATE,
+        creator_id=None,
+    )
+    db_session.add(cc_pair)
+    db_session.flush()
+    db_session.add(
+        UserGroup__ConnectorCredentialPair(
+            user_group_id=group.id, cc_pair_id=cc_pair.id
+        )
+    )
+    db_session.flush()
+    return cc_pair
+
+
+def _make_built_in_skill_row(db_session: Session, *, built_in_skill_id: str) -> Skill:
+    skill = Skill(
+        id=uuid4(),
+        slug=built_in_skill_id,
+        name=built_in_skill_id,
+        description="test built-in",
+        built_in_skill_id=built_in_skill_id,
+        bundle_file_id=None,
+        bundle_sha256=None,
+        is_public=True,
+        enabled=True,
+    )
+    db_session.add(skill)
+    db_session.flush()
+    return skill
+
+
+def _reset_built_in_skill_row(db_session: Session, *, built_in_skill_id: str) -> Skill:
+    from sqlalchemy import delete
+
+    db_session.execute(delete(Skill).where(Skill.slug == built_in_skill_id))
+    return _make_built_in_skill_row(db_session, built_in_skill_id=built_in_skill_id)
+
+
+def _seed_custom_skill(
+    db_session: Session,
+    *,
+    slug: str,
+    public: bool,
+    body: str,
+    group: UserGroup | None = None,
+) -> Skill:
+    """Create a custom ``Skill`` row + its FileStore bundle (no HTTP)."""
+    import hashlib
+
+    from onyx.configs.constants import FileOrigin
+    from onyx.db.models import Skill__UserGroup
+    from onyx.file_store.file_store import get_default_file_store
+
+    bundle_bytes = _bundle(slug, body)
+    file_store = get_default_file_store()
+    file_store.initialize()
+    bundle_file_id = file_store.save_file(
+        content=io.BytesIO(bundle_bytes),
+        display_name=f"{slug}.zip",
+        file_origin=FileOrigin.SKILL_BUNDLE,
+        file_type="application/zip",
+    )
+    skill = Skill(
+        id=uuid4(),
+        slug=slug,
+        name=slug,
+        description=f"Seeded skill {slug}",
+        bundle_file_id=bundle_file_id,
+        bundle_sha256=hashlib.sha256(bundle_bytes).hexdigest(),
+        is_public=public,
+        enabled=True,
+    )
+    db_session.add(skill)
+    db_session.flush()
+    if group is not None:
+        db_session.add(Skill__UserGroup(skill_id=skill.id, user_group_id=group.id))
+        db_session.flush()
+    db_session.commit()
+    db_session.refresh(skill)
+    return skill
+
+
+def _set_sandbox_status(
+    db_session: Session, sandbox_id: UUID, status: SandboxStatus
+) -> None:
+    row = db_session.get(Sandbox, sandbox_id)
+    assert row is not None
+    row.status = status
+    db_session.commit()
+
+
+@pytest.fixture
+def db_group_factory(
+    db_session: Session,
+    tenant_context: None,  # noqa: ARG001
+) -> Generator[Callable[[str], UserGroup], None, None]:
+    """Committed DB ``UserGroup`` rows; memberships + groups removed on teardown."""
+    group_ids: list[int] = []
+
+    def _create(name: str) -> UserGroup:
+        group = _make_db_group(db_session, name)
+        db_session.commit()
+        db_session.refresh(group)
+        group_ids.append(group.id)
+        return group
+
+    try:
+        yield _create
+    finally:
+        db_session.rollback()
+        db_session.query(User__UserGroup).filter(
+            User__UserGroup.user_group_id.in_(group_ids or [-1])
+        ).delete(synchronize_session=False)
+        for group_id in group_ids:
+            row = db_session.get(UserGroup, group_id)
+            if row is not None:
+                db_session.delete(row)
+        db_session.commit()
+
+
+def _orm_user(db_session: Session, api_user: DATestUser) -> User:
+    """The committed ``User`` ORM row for an API-provisioned test user."""
+    db_session.expire_all()
+    row = db_session.get(User, UUID(api_user.id))
+    assert row is not None, f"No User row for API user {api_user.id}"
+    return row
+
+
+def _api_sandbox_id(db_session: Session, api_user: DATestUser) -> UUID:
+    """The provisioned sandbox id for an API-provisioned test user."""
+    db_session.expire_all()
+    row = db_session.query(Sandbox).filter(Sandbox.user_id == UUID(api_user.id)).one()
+    return row.id
 
 
 class TestSkillPush:
@@ -339,3 +542,192 @@ class TestSkillPush:
         skill_files = [p for p in skill_dir.rglob("*") if p.is_file()]
         assert len(skill_files) == 1
         assert skill_files[0].name == "SKILL.md"
+
+
+class TestSkillPushLowLevel:
+    """Behaviours that need control the admin API does not expose.
+
+    These drive ``push_skill_to_affected_sandboxes`` / ``hydrate_sandbox_skills``
+    directly against real provisioned pods, mutating committed DB rows
+    (sandbox status, connector visibility, built-in skill rows) to set up the
+    scenario. Provisioning still goes through the deployed API so each pod has
+    the DB rows the push pipeline resolves against.
+    """
+
+    def test_push_skips_sleeping_sandboxes(
+        self,
+        db_session: Session,
+        tenant_context: None,  # noqa: ARG002
+        running_sandbox: Callable[..., SandboxHandle],
+    ) -> None:
+        handle = running_sandbox()
+        [api_user] = _create_users(1)
+        [workspace] = handle.provision_api_users([api_user])
+
+        _set_sandbox_status(
+            db_session, _api_sandbox_id(db_session, api_user), SandboxStatus.SLEEPING
+        )
+
+        skill = _seed_custom_skill(
+            db_session,
+            slug=f"sleeping-{uuid4().hex[:6]}",
+            public=True,
+            body="anything\n",
+        )
+
+        push_skill_to_affected_sandboxes(skill, db_session)
+
+        # Pod exists (we provisioned it) but the push must not have written the
+        # managed/skills tree for a non-RUNNING sandbox.
+        assert workspace.exists()
+        assert not _skills_dir(workspace).exists()
+
+    def test_push_skips_terminated_sandboxes(
+        self,
+        db_session: Session,
+        tenant_context: None,  # noqa: ARG002
+        running_sandbox: Callable[..., SandboxHandle],
+    ) -> None:
+        handle = running_sandbox()
+        [api_user] = _create_users(1)
+        [workspace] = handle.provision_api_users([api_user])
+
+        _set_sandbox_status(
+            db_session, _api_sandbox_id(db_session, api_user), SandboxStatus.TERMINATED
+        )
+
+        skill = _seed_custom_skill(
+            db_session,
+            slug=f"terminated-{uuid4().hex[:6]}",
+            public=True,
+            body="anything\n",
+        )
+
+        push_skill_to_affected_sandboxes(skill, db_session)
+
+        assert workspace.exists()
+        assert not _skills_dir(workspace).exists()
+
+    def test_company_search_skill_rendered_per_user(
+        self,
+        db_session: Session,
+        tenant_context: None,  # noqa: ARG002
+        running_sandbox: Callable[..., SandboxHandle],
+        db_group_factory: Callable[[str], UserGroup],
+    ) -> None:
+        """Each user's company-search SKILL.md reflects only connectors they can
+        access. Baseline-diff approach: hydrate BEFORE creating PRIVATE cc_pairs
+        (baseline), then again AFTER. The diff isolates our cc_pairs from any
+        PUBLIC ones leaked by other tests.
+        """
+        handle = running_sandbox()
+
+        _reset_built_in_skill_row(db_session, built_in_skill_id="company-search")
+        db_session.commit()
+
+        api_user_a, api_user_b = _create_users(2)
+        [ws_a, ws_b] = handle.provision_api_users([api_user_a, api_user_b])
+        user_a = _orm_user(db_session, api_user_a)
+        user_b = _orm_user(db_session, api_user_b)
+
+        group_a = db_group_factory(f"cs-a-{uuid4().hex[:6]}")
+        group_b = db_group_factory(f"cs-b-{uuid4().hex[:6]}")
+        _add_user_to_group(db_session, user_a, group_a)
+        _add_user_to_group(db_session, user_b, group_b)
+        db_session.commit()
+
+        sandbox_a = _api_sandbox_id(db_session, api_user_a)
+        sandbox_b = _api_sandbox_id(db_session, api_user_b)
+
+        # Baseline: hydrate with no PRIVATE cc_pairs for these users.
+        hydrate_sandbox_skills(sandbox_id=sandbox_a, user=user_a, db_session=db_session)
+        hydrate_sandbox_skills(sandbox_id=sandbox_b, user=user_b, db_session=db_session)
+        baseline_a = set(
+            _skill_file_path(ws_a, "company-search").read_text().splitlines()
+        )
+        baseline_b = set(
+            _skill_file_path(ws_b, "company-search").read_text().splitlines()
+        )
+
+        # Create PRIVATE cc_pairs, each linked to one group only.
+        _make_private_cc_pair(db_session, DocumentSource.SLACK, group_a)
+        _make_private_cc_pair(db_session, DocumentSource.GOOGLE_DRIVE, group_b)
+        db_session.commit()
+
+        # Re-hydrate.
+        hydrate_sandbox_skills(sandbox_id=sandbox_a, user=user_a, db_session=db_session)
+        hydrate_sandbox_skills(sandbox_id=sandbox_b, user=user_b, db_session=db_session)
+        after_a = set(_skill_file_path(ws_a, "company-search").read_text().splitlines())
+        after_b = set(_skill_file_path(ws_b, "company-search").read_text().splitlines())
+
+        # Lines each user GAINED (diff cancels out leaked PUBLIC cc_pairs).
+        gained_a = after_a - baseline_a
+        gained_b = after_b - baseline_b
+
+        # User A gained their PRIVATE source, not user B's.
+        assert any("slack" in line for line in gained_a)
+        assert not any("google_drive" in line for line in gained_a)
+
+        # User B gained their PRIVATE source, not user A's.
+        assert any("google_drive" in line for line in gained_b)
+        assert not any("slack" in line for line in gained_b)
+
+    def test_template_files_never_shipped(
+        self,
+        db_session: Session,
+        tenant_context: None,  # noqa: ARG002
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        running_sandbox: Callable[..., SandboxHandle],
+    ) -> None:
+        handle = running_sandbox()
+
+        # Build a synthetic built-in skill source tree with a mix of files
+        # the exclusion rule should keep IN and files it must keep OUT.
+        slug = f"excl-builtin-{uuid4().hex[:6]}"
+        skills_root = tmp_path / "builtin_src"
+        source_dir = skills_root / slug
+        source_dir.mkdir(parents=True)
+
+        # In: SKILL.md + a vanilla script.
+        (source_dir / "SKILL.md").write_text(
+            f"---\nname: {slug}\ndescription: exclusion test\n---\n# body\n"
+        )
+        (source_dir / "script.py").write_text("print('hello')\n")
+
+        # Out: template file (rendered separately), dotfile, __pycache__.
+        (source_dir / "notes.template").write_text("templated stuff\n")
+        (source_dir / ".hidden").write_text("secret\n")
+        pycache = source_dir / "__pycache__"
+        pycache.mkdir()
+        (pycache / "foo.pyc").write_bytes(b"\x00\x01")
+
+        # source_dir is computed as BUILTIN_SKILLS_PATH/<id>; redirect the root
+        # at our synthetic tree so the definition resolves to source_dir.
+        monkeypatch.setattr(built_in_module, "BUILTIN_SKILLS_PATH", skills_root)
+        monkeypatch.setitem(
+            built_in_module.BUILT_IN_SKILLS,
+            slug,
+            BuiltInSkillDefinition(built_in_skill_id=slug),
+        )
+        _make_built_in_skill_row(db_session, built_in_skill_id=slug)
+
+        [api_user] = _create_users(1)
+        [workspace] = handle.provision_api_users([api_user])
+        user = _orm_user(db_session, api_user)
+        sandbox_id = _api_sandbox_id(db_session, api_user)
+        db_session.commit()
+
+        hydrate_sandbox_skills(sandbox_id=sandbox_id, user=user, db_session=db_session)
+
+        skill_dir = _skills_dir(workspace) / slug
+        names_present = {p.name for p in skill_dir.rglob("*") if p.is_file()}
+
+        assert "SKILL.md" in names_present
+        assert "script.py" in names_present
+        assert "notes.template" not in names_present
+        assert ".hidden" not in names_present
+        assert "foo.pyc" not in names_present
+
+        # And the __pycache__ subdir was never materialised.
+        assert not (skill_dir / "__pycache__").exists()
