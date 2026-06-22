@@ -113,10 +113,15 @@ def _create_or_login_seed_admin() -> DATestUser:
 
 
 @pytest.fixture(scope="session", autouse=True)
-def _session_seed_admin(  # noqa: ARG001
+def _module_reset_and_seed(  # noqa: ARG001
     _test_client: httpx.Client,
 ) -> Generator[DATestUser, None, None]:
-    """Seed through the deployed API without resetting the live cluster DB."""
+    """Seed through the deployed API without resetting the live cluster DB.
+
+    The name must match the parent craft/integration autouse fixture so it
+    overrides it -- otherwise the parent's ``UserManager.create`` admin seeding
+    also runs and the duplicate registration 400s.
+    """
     admin = _create_or_login_seed_admin()
     provider = LLMProviderManager.create(
         user_performing_action=admin,
@@ -132,5 +137,5 @@ def _session_seed_admin(  # noqa: ARG001
 
 
 @pytest.fixture(scope="session")
-def k8s_admin_user(_session_seed_admin: DATestUser) -> DATestUser:
-    return _session_seed_admin
+def k8s_admin_user(_module_reset_and_seed: DATestUser) -> DATestUser:
+    return _module_reset_and_seed

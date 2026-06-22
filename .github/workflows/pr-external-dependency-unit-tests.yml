@@ -27,6 +27,10 @@ permissions:
 env:
   SANDBOX_BACKEND: "docker"
 
+  # The folded craft/api EDU tests boot the full app, which fail-closes on an
+  # empty USER_AUTH_SECRET (#12038).
+  USER_AUTH_SECRET: "edu-ci-only-dummy-secret"
+
   # AWS credentials for S3-specific test
   S3_AWS_ACCESS_KEY_ID_FOR_TEST: ${{ secrets.S3_AWS_ACCESS_KEY_ID }}
   S3_AWS_SECRET_ACCESS_KEY_FOR_TEST: ${{ secrets.S3_AWS_SECRET_ACCESS_KEY }}
