@@ -12,11 +12,11 @@ from typing import Any
 from uuid import uuid4
 
 from tests.integration.common_utils.test_models import DATestUser
-from tests.integration.tests.craft.user_library_http import _delete
-from tests.integration.tests.craft.user_library_http import _make_zip
-from tests.integration.tests.craft.user_library_http import _tree
-from tests.integration.tests.craft.user_library_http import _upload
-from tests.integration.tests.craft.user_library_http import _upload_zip
+from tests.integration.tests.craft.user_library_http import delete_user_library_file
+from tests.integration.tests.craft.user_library_http import list_user_library_tree
+from tests.integration.tests.craft.user_library_http import make_zip_bytes
+from tests.integration.tests.craft.user_library_http import upload_user_library_files
+from tests.integration.tests.craft.user_library_http import upload_user_library_zip
 
 
 def _find_doc_by_name(
@@ -41,7 +41,9 @@ def test_upload_persists_file_to_s3(admin_user: DATestUser) -> None:
     """
     filename = f"persist-{uuid4().hex[:8]}.bin"
     payload = b"persisted-bytes-" + uuid4().hex.encode()
-    response = _upload(admin_user, [(filename, payload, "application/octet-stream")])
+    response = upload_user_library_files(
+        admin_user, [(filename, payload, "application/octet-stream")]
+    )
     response.raise_for_status()
     body = response.json()
 
@@ -54,7 +56,7 @@ def test_upload_persists_file_to_s3(admin_user: DATestUser) -> None:
 
     # Reachable in the tree listing — confirms the document row was
     # actually upserted, not just returned in the response body.
-    tree = _tree(admin_user)
+    tree = list_user_library_tree(admin_user)
     assert any(e["id"] == entry["id"] for e in tree)
 
 
@@ -62,7 +64,7 @@ def test_upload_batch_over_count_cap_rejects(admin_user: DATestUser) -> None:
     """A batch upload exceeding ``USER_LIBRARY_MAX_FILES_PER_UPLOAD`` is rejected with 400."""
     # CI lowers USER_LIBRARY_MAX_FILES_PER_UPLOAD to 5.
     files = [(f"tiny-{i}-{uuid4().hex[:6]}.txt", b"x", "text/plain") for i in range(6)]
-    response = _upload(admin_user, files)
+    response = upload_user_library_files(admin_user, files)
 
     assert response.status_code == 400
 
@@ -74,20 +76,20 @@ def test_upload_zip_extracts_and_applies_caps_recursively(
     # First verify the happy zip path: a small zip uploads and yields
     # one entry per file in the tree.
     small_member_name = f"inner-{uuid4().hex[:6]}.txt"
-    small_zip = _make_zip({small_member_name: b"hello"})
-    response = _upload_zip(admin_user, small_zip, filename="small.zip")
+    small_zip = make_zip_bytes({small_member_name: b"hello"})
+    response = upload_user_library_zip(admin_user, small_zip, filename="small.zip")
     response.raise_for_status()
     body = response.json()
     assert body["total_uploaded"] == 1
     [entry] = body["entries"]
     # Inner file should be present in the tree.
-    tree = _tree(admin_user)
+    tree = list_user_library_tree(admin_user)
     assert any(small_member_name in e.get("name", "") for e in tree)
 
     # CI lowers USER_LIBRARY_MAX_FILES_PER_UPLOAD to 5; a 6-member zip trips it.
     over_cap_members = {f"file-{i}-{uuid4().hex[:4]}.txt": b"x" for i in range(6)}
-    zip_bytes = _make_zip(over_cap_members)
-    response = _upload_zip(admin_user, zip_bytes)
+    zip_bytes = make_zip_bytes(over_cap_members)
+    response = upload_user_library_zip(admin_user, zip_bytes)
     assert response.status_code == 400
 
 
@@ -102,14 +104,14 @@ def test_delete_file_removes_s3_blob(admin_user: DATestUser) -> None:
     the writer call.
     """
     filename = f"delete-{uuid4().hex[:6]}.txt"
-    response = _upload(admin_user, [(filename, b"bye", "text/plain")])
+    response = upload_user_library_files(admin_user, [(filename, b"bye", "text/plain")])
     response.raise_for_status()
     document_id = response.json()["entries"][0]["id"]
 
-    assert _find_doc_by_name(_tree(admin_user), filename) is not None
+    assert _find_doc_by_name(list_user_library_tree(admin_user), filename) is not None
 
-    delete_response = _delete(admin_user, document_id)
+    delete_response = delete_user_library_file(admin_user, document_id)
     delete_response.raise_for_status()
     assert delete_response.json()["deleted"] == document_id
 
-    assert _find_doc_by_name(_tree(admin_user), filename) is None
+    assert _find_doc_by_name(list_user_library_tree(admin_user), filename) is None

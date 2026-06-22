@@ -16,9 +16,9 @@ from typing import Any
 from uuid import uuid4
 
 from tests.integration.common_utils.test_models import DATestUser
-from tests.integration.tests.craft.user_library_http import _delete
-from tests.integration.tests.craft.user_library_http import _tree
-from tests.integration.tests.craft.user_library_http import _upload
+from tests.integration.tests.craft.user_library_http import delete_user_library_file
+from tests.integration.tests.craft.user_library_http import list_user_library_tree
+from tests.integration.tests.craft.user_library_http import upload_user_library_files
 
 
 def _find_doc_by_name(
@@ -41,14 +41,16 @@ def test_cross_user_access_returns_404(
     is that the foreign user cannot read or mutate the file.
     """
     filename = f"cross-{uuid4().hex[:6]}.txt"
-    response = _upload(admin_user, [(filename, b"private", "text/plain")])
+    response = upload_user_library_files(
+        admin_user, [(filename, b"private", "text/plain")]
+    )
     response.raise_for_status()
     document_id = response.json()["entries"][0]["id"]
 
     # basic_user cannot delete admin's file.
-    delete_response = _delete(basic_user, document_id)
+    delete_response = delete_user_library_file(basic_user, document_id)
     assert delete_response.status_code in (403, 404)
 
     # And basic_user's tree does not contain admin's row.
-    basic_tree = _tree(basic_user)
+    basic_tree = list_user_library_tree(basic_user)
     assert all(e["id"] != document_id for e in basic_tree)

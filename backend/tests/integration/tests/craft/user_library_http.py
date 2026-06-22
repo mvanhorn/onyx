@@ -28,7 +28,7 @@ def _multipart_headers(user: DATestUser) -> dict[str, str]:
     return {k: v for k, v in user.headers.items() if k.lower() != "content-type"}
 
 
-def _upload(
+def upload_user_library_files(
     user: DATestUser,
     files: Iterable[tuple[str, bytes, str | None]],
     path: str = "/",
@@ -49,7 +49,7 @@ def _upload(
     )
 
 
-def _upload_zip(
+def upload_user_library_zip(
     user: DATestUser,
     zip_bytes: bytes,
     path: str = "/",
@@ -64,7 +64,7 @@ def _upload_zip(
     )
 
 
-def _tree(user: DATestUser) -> list[dict[str, Any]]:
+def list_user_library_tree(user: DATestUser) -> list[dict[str, Any]]:
     response = client.get(
         _url("tree"),
         headers=user.headers,
@@ -76,7 +76,7 @@ def _tree(user: DATestUser) -> list[dict[str, Any]]:
     return body
 
 
-def _delete(user: DATestUser, document_id: str) -> httpx.Response:
+def delete_user_library_file(user: DATestUser, document_id: str) -> httpx.Response:
     return client.delete(
         _url("files", document_id),
         headers=user.headers,
@@ -84,7 +84,7 @@ def _delete(user: DATestUser, document_id: str) -> httpx.Response:
     )
 
 
-def _make_zip(members: dict[str, bytes]) -> bytes:
+def make_zip_bytes(members: dict[str, bytes]) -> bytes:
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         for name, data in members.items():

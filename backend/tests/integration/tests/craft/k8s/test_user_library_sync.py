@@ -16,11 +16,11 @@ from onyx.server.features.build.configs import SANDBOX_BACKEND
 from onyx.server.features.build.configs import SandboxBackend
 from tests.integration.tests.craft.k8s.k8s_fixtures import SandboxHandle
 from tests.integration.tests.craft.k8s.k8s_fixtures import WorkspaceProxy
-from tests.integration.tests.craft.user_library_http import _delete
-from tests.integration.tests.craft.user_library_http import _make_zip
-from tests.integration.tests.craft.user_library_http import _tree
-from tests.integration.tests.craft.user_library_http import _upload
-from tests.integration.tests.craft.user_library_http import _upload_zip
+from tests.integration.tests.craft.user_library_http import delete_user_library_file
+from tests.integration.tests.craft.user_library_http import list_user_library_tree
+from tests.integration.tests.craft.user_library_http import make_zip_bytes
+from tests.integration.tests.craft.user_library_http import upload_user_library_files
+from tests.integration.tests.craft.user_library_http import upload_user_library_zip
 
 pytestmark = pytest.mark.skipif(
     SANDBOX_BACKEND != SandboxBackend.KUBERNETES,
@@ -72,7 +72,7 @@ class TestUserLibrarySync:
         payload = b"spreadsheet data here"
         filename = f"sync-{uuid4().hex[:8]}.xlsx"
 
-        response = _upload(
+        response = upload_user_library_files(
             handle.api_user,
             [(filename, payload, "application/octet-stream")],
         )
@@ -91,9 +91,9 @@ class TestUserLibrarySync:
         member = f"folder-{uuid4().hex[:6]}/real_file.csv"
         payload = b"row1,row2"
 
-        response = _upload_zip(
+        response = upload_user_library_zip(
             handle.api_user,
-            _make_zip({member: payload}),
+            make_zip_bytes({member: payload}),
         )
         response.raise_for_status()
 
@@ -111,7 +111,7 @@ class TestUserLibrarySync:
 
         payload = b"table-data"
         filename = f"table-{uuid4().hex[:8]}.csv"
-        response = _upload(
+        response = upload_user_library_files(
             handle.api_user,
             [(filename, payload, "text/csv")],
         )
@@ -134,7 +134,7 @@ class TestUserLibrarySync:
         handle = running_sandbox()
         filename = f"to-delete-{uuid4().hex[:8]}.txt"
 
-        response = _upload(
+        response = upload_user_library_files(
             handle.api_user,
             [(filename, b"bye", "text/plain")],
         )
@@ -143,9 +143,12 @@ class TestUserLibrarySync:
         target = _library_path(handle.workspace_path, filename)
         _wait_for_file(target, expected=b"bye")
 
-        delete_response = _delete(handle.api_user, document_id)
+        delete_response = delete_user_library_file(handle.api_user, document_id)
         delete_response.raise_for_status()
         assert delete_response.json()["deleted"] == document_id
-        assert all(entry["id"] != document_id for entry in _tree(handle.api_user))
+        assert all(
+            entry["id"] != document_id
+            for entry in list_user_library_tree(handle.api_user)
+        )
 
         _wait_for_absent(target)
