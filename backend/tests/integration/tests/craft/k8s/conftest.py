@@ -1,9 +1,4 @@
-"""Fixtures for the Craft Kubernetes integration suite.
-
-These tests run against a Helm-installed kind cluster managed by
-``pr-craft-k8s-tests.yml``. API-facing setup uses the deployed api_server via
-``httpx.Client``; in-cluster Celery workers are started by the Helm chart.
-"""
+"""Fixtures for the Craft Kubernetes integration suite."""
 
 from __future__ import annotations
 
@@ -32,7 +27,7 @@ pytest_plugins = (
 
 @pytest.fixture(scope="session", autouse=True)
 def _run_migrations() -> None:
-    """No-op override; the workflow runs Alembic after Postgres is reachable."""
+    """No-op override; the workflow runs Alembic separately."""
     return None
 
 
@@ -73,13 +68,8 @@ def seed_dev_license_for_session() -> None:
 
 
 def _is_user_already_exists(response: httpx.Response) -> bool:
-    """True only for a genuine "already registered" signal.
-
-    FastAPI-Users returns 400 with detail ``REGISTER_USER_ALREADY_EXISTS`` for a
-    duplicate registration. A malformed-request 400 (bad email, missing field)
-    must NOT be treated as "exists" — otherwise it gets masked by a confusing
-    second failure at the login step.
-    """
+    # Only a 400 with detail REGISTER_USER_ALREADY_EXISTS counts; a malformed
+    # request also 400s but must not be treated as "exists".
     if response.status_code == 409:
         return True
     if response.status_code != 400:
@@ -118,9 +108,8 @@ def _module_reset_and_seed(  # noqa: ARG001
 ) -> Generator[DATestUser, None, None]:
     """Seed through the deployed API without resetting the live cluster DB.
 
-    The name must match the parent craft/integration autouse fixture so it
-    overrides it -- otherwise the parent's ``UserManager.create`` admin seeding
-    also runs and the duplicate registration 400s.
+    Name must match the parent craft autouse fixture so it overrides (rather
+    than runs alongside) the parent's admin seeding.
     """
     admin = _create_or_login_seed_admin()
     provider = LLMProviderManager.create(

@@ -1,9 +1,4 @@
-"""Shared HTTP helpers for the user-library endpoints.
-
-Used by both the integration user-library tests and the k8s user-library
-sync tests, which hit the same ``onyx.server.features.build.user_library.api``
-endpoints but assert on different effects (DB/tree rows vs. on-pod files).
-"""
+"""Shared HTTP helpers for the user-library endpoints."""
 
 from __future__ import annotations
 

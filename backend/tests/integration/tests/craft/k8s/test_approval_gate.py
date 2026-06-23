@@ -1,18 +1,4 @@
-"""Approval-gate tests in the full Craft k8s integration lane.
-
-Runs against real API/web/Celery/backing services, sandbox proxy, and sandbox
-pods from the Helm-installed kind stack. Each test uses the deployed API to
-create user/session state, drives a real sandbox-side curl against slack.com
-tagged with the session id (as the opencode plugin does in production), and
-asserts the ApprovalDecision flow. Complements the in-process
-``test_approvals_api.py`` by exercising the real proxy/Redis/SIGTERM-drain
-paths.
-
-Run with::
-
-    SANDBOX_BACKEND=kubernetes python -m dotenv -f .vscode/.env run -- \\
-        pytest backend/tests/integration/tests/craft/k8s/test_approval_gate.py -v
-"""
+"""Approval-gate flow against the real proxy/Redis/SIGTERM-drain paths."""
 
 from __future__ import annotations
 
@@ -68,18 +54,14 @@ pytestmark = [
         SANDBOX_BACKEND != SandboxBackend.KUBERNETES,
         reason="K8s tests require SANDBOX_BACKEND=kubernetes; run in the dedicated K8s CI job.",
     ),
-    # Snapshot/restore the skill tables around each test (see k8s_db_fixtures).
     pytest.mark.craft_skill_isolation,
 ]
 
-# Label the helm chart attaches to the proxy Deployment + pods.
 _PROXY_COMPONENT_LABEL = "app.kubernetes.io/component=sandbox-proxy"
 
-# Matches catalog action ``slack.messages.write``.
 _SLACK_POST_MESSAGE_URL = "https://slack.com/api/chat.postMessage"
 
-# Spec value for approval_cache.WAIT_TIMEOUT_S (pinned by the EDU suite); the
-# slow wait-timeout tests size their curl/poll windows off it.
+# Spec value for approval_cache.WAIT_TIMEOUT_S; slow tests size their windows off it.
 _WAIT_TIMEOUT_S_SPEC = 180
 
 
@@ -124,23 +106,10 @@ def _action_policies_for_restore(
 def _seed_slack_external_app(
     k8s_admin_user: DATestUser,
 ) -> Generator[None, None, None]:
-    """
-    Seeds an enabled Slack ``external_app`` so the matcher claims
-    ``chat.postMessage``. The K8s lane doesn't auto-provision
-    (``AUTO_PROVISION_DEFAULT_EXTERNAL_APPS`` defaults off and only fires in MT
-    tenant provisioning), so without this row every test below would 404 the
-    matcher and never park an approval.
-
-    Survives the per-test ``_isolate_skill_tables`` snapshot/restore because it
-    commits before the first test in this module runs -- the isolation fixture's
-    baseline captures it and restores it after each test.
-    """
+    """Seed an enabled Slack ``external_app`` so the matcher claims ``chat.postMessage``."""
     app_id, previous = _upsert_slack_external_app(
         k8s_admin_user,
-        # Fake token. An unfillable template short-circuits the ASK gate
-        # (forwards bare, no DB row), which breaks every gate-flow test below.
-        # ``test_ask_with_uninvokable_app_forwards_bare`` strips this back out
-        # through the admin API to exercise that short-circuit path.
+        # Fake token; an unfillable template would short-circuit the ASK gate.
         organization_credentials={"access_token": "fake-test-token"},
     )
     try:
@@ -172,11 +141,10 @@ def _post_slack_via_curl(
     max_time_s: int = 240,
     session_id: UUID | None = None,
 ) -> None:
-    """Drives a sandbox-side curl against Slack's chat.postMessage.
+    """Drive a sandbox-side curl against Slack's chat.postMessage.
 
     The bearer is intentionally fake — Slack responds ``invalid_auth`` if the
-    request reaches it (relied on by the APPROVED test). ``session_id`` tags the
-    egress so the gate resolves the session; omit it for the untagged
+    request reaches it. ``session_id`` tags the egress; omit it for the untagged
     fail-closed path.
     """
     pod_exec_async(
@@ -198,12 +166,7 @@ def _post_slack_via_curl(
 def _wait_for_pending_approval(
     db_session: Session, session_id: UUID, timeout_s: float = 30
 ) -> ActionApproval:
-    """
-    Polls until a pending (``decision IS NULL``) row exists for ``session_id``.
-
-    The proxy commits the row asynchronously, so we must observe it before
-    submitting a decision.
-    """
+    """Poll until a pending (``decision IS NULL``) row exists for ``session_id``."""
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         row = (
@@ -224,12 +187,7 @@ def _wait_for_pending_approval(
 
 
 def _approval_count_for_user(db_session: Session, user_id: UUID) -> int:
-    """
-    Counts approvals across every session owned by ``user_id``.
-
-    Wider than per-session so a gate bug minting under a different session_id
-    still trips the assertion.
-    """
+    """Count approvals across every session owned by ``user_id``."""
     db_session.expire_all()
     return (
         db_session.query(ActionApproval)
@@ -240,12 +198,7 @@ def _approval_count_for_user(db_session: Session, user_id: UUID) -> int:
 
 
 def _find_proxy_pod_name(k8s: client.CoreV1Api) -> str:
-    """Returns the name of one running sandbox-proxy pod.
-
-    Assumes ``replicas == 1`` (helm chart default). If scaled higher we return
-    an arbitrary ``items[0]``, and the SIGTERM-drain test would only drain that
-    one replica.
-    """
+    """Return the name of one running sandbox-proxy pod (assumes ``replicas == 1``)."""
     pods = k8s.list_namespaced_pod(
         namespace=SANDBOX_PROXY_NAMESPACE,
         label_selector=_PROXY_COMPONENT_LABEL,
@@ -260,11 +213,9 @@ def _find_proxy_pod_name(k8s: client.CoreV1Api) -> str:
 
 
 def _find_proxy_pod_ip(k8s: client.CoreV1Api) -> str:
-    """Returns the pod IP of one running sandbox-proxy pod.
+    """Return the pod IP of one running sandbox-proxy pod.
 
-    The rogue pod in test_unidentified_sandbox_403_from_non_sandbox_pod needs
-    this — it can't resolve the ``sandbox-proxy`` host alias the real sandbox
-    spec installs.
+    The rogue pod can't resolve the ``sandbox-proxy`` host alias, so it needs the IP.
     """
     pods = k8s.list_namespaced_pod(
         namespace=SANDBOX_PROXY_NAMESPACE,
@@ -280,10 +231,6 @@ def _find_proxy_pod_ip(k8s: client.CoreV1Api) -> str:
 
 
 def _assert_403_error_code(body: str, expected_code: str) -> None:
-    """
-    Asserts a 403 body carries the expected error code, ignoring JSON
-    whitespace.
-    """
     normalized = body.replace(" ", "")
     assert f'"error":"{expected_code}"' in normalized, (
         f"Expected error_code={expected_code!r} in body, got: {body!r}"
@@ -339,12 +286,7 @@ def gated_session(
 ) -> Generator[tuple[DATestUser, UUID, str], None, None]:
     """Resolve the API-created active ``BuildSession`` backing ``live_pod``.
 
-    ``live_pod`` creates the session through the deployed API, so the owner and
-    workspace are already committed exactly as production creates them.
-
-    No explicit ``tenant_context`` dependency: ``k8s_manager`` (via
-    ``live_pod``) already sets ``CURRENT_TENANT_ID_CONTEXTVAR`` before this body
-    runs. If that behaviour is removed this fixture breaks silently.
+    ``live_pod`` (via ``k8s_manager``) already sets ``CURRENT_TENANT_ID_CONTEXTVAR``.
     """
     sandbox_id, session_id, pod_name = live_pod
 
@@ -368,7 +310,6 @@ def test_rejected_decision_returns_403_user_rejected(
     gated_session: tuple[DATestUser, UUID, str],
     db_session: Session,
 ) -> None:
-    """REJECTED decision → proxy writes 403 ``user_rejected`` to the sandbox."""
     api_user, session_id, pod_name = gated_session
 
     output_path = f"/tmp/curl_reject_{uuid4().hex[:8]}"
@@ -405,11 +346,7 @@ def test_approved_decision_forwards_to_slack(
     gated_session: tuple[DATestUser, UUID, str],
     db_session: Session,
 ) -> None:
-    """APPROVED → proxy forwards to Slack.
-
-    Slack's 200 + ``invalid_auth`` body (the fake bearer can't validate) is the
-    proof the request actually reached slack.com.
-    """
+    """APPROVED → proxy forwards to Slack (200 + ``invalid_auth`` proves it reached slack.com)."""
     api_user, session_id, pod_name = gated_session
 
     output_path = f"/tmp/curl_approve_{uuid4().hex[:8]}"
@@ -448,8 +385,7 @@ def test_expired_on_wait_timeout(
 ) -> None:
     """No decision → proxy claims EXPIRED after ``WAIT_TIMEOUT_S``.
 
-    curl's --max-time must outlive the spec window so we see the proxy's 403
-    rather than the client tearing down first.
+    curl's --max-time must outlive the spec window so we see the proxy's 403.
     """
     _api_user, session_id, pod_name = gated_session
 
@@ -485,11 +421,7 @@ def test_sigterm_drain_unblocks_parked_request(
     gated_session: tuple[DATestUser, UUID, str],
     db_session: Session,
 ) -> None:
-    """Deleting the parked proxy pod must drain → wake → EXPIRED.
-
-    Without the drain hook the curl would hang until ``WAIT_TIMEOUT_S``; we
-    assert it unblocks well inside that window.
-    """
+    """Deleting the parked proxy pod must drain → wake → EXPIRED (well inside ``WAIT_TIMEOUT_S``)."""
     _, session_id, pod_name = gated_session
 
     output_path = f"/tmp/curl_drain_{uuid4().hex[:8]}"
@@ -499,8 +431,6 @@ def test_sigterm_drain_unblocks_parked_request(
 
     _wait_for_pending_approval(db_session, session_id)
 
-    # Don't wait for graceful termination — the proxy's SIGTERM drain coroutine
-    # is what should fire the wakes.
     proxy_pod_name = _find_proxy_pod_name(k8s_client)
     logger.info("test deleting proxy pod %s", proxy_pod_name)
     k8s_client.delete_namespaced_pod(
@@ -530,7 +460,6 @@ def test_sigterm_drain_unblocks_parked_request(
             f"{[(r.approval_id, r.decision) for r in rows]}"
         )
     finally:
-        # Restore proxy health before the next test runs.
         wait_for_proxy_redeploy(k8s_client, timeout_s=180)
 
 
@@ -576,8 +505,7 @@ def test_gated_egress_without_session_tag_fails_closed(
 ) -> None:
     """Gated request with no session tag → 403 ``no_active_session``, no row.
 
-    Resolution is tag-based only (no most-recent-active fallback), so it fails
-    closed even though an ACTIVE session exists for the user.
+    Resolution is tag-based only — no most-recent-active fallback.
     """
     api_user, _, pod_name = gated_session
     user_id = UUID(api_user.id)
@@ -606,17 +534,11 @@ def test_ask_with_uninvokable_app_forwards_bare(
     gated_session: tuple[DATestUser, UUID, str],
     db_session: Session,
 ) -> None:
-    """ASKs on an app whose auth template can't be filled forwards bare.
-
-    The credential gate's documented short-circuit: With no credentials to
-    inject after approval, the gate skips the ASK prompt and forwards the
-    request as-is rather than parking it.
-    """
+    """ASKs on an app whose auth template can't be filled forwards bare, no row."""
     api_user, session_id, pod_name = gated_session
     user_id = UUID(api_user.id)
 
-    # Strip the org credential the module seed put on Slack so app_is_available
-    # falls to False. _isolate_skill_tables restores the row after this test.
+    # Strip the seeded org credential so app_is_available falls to False.
     _upsert_slack_external_app(
         k8s_admin_user,
         organization_credentials={},
@@ -631,9 +553,6 @@ def test_ask_with_uninvokable_app_forwards_bare(
         session_id=session_id,
     )
 
-    # Slack returns HTTP 200 with `invalid_auth` in the body for the curl's fake
-    # bearer -- the 200 + body is the proof the request actually reached
-    # slack.com bare (no injection from the gate).
     status_code, body = wait_for_pod_exec_output(
         k8s_client, pod_name, output_path, timeout_s=30
     )
@@ -656,11 +575,7 @@ def test_sse_merger_emits_approval_requested_packet(
     gated_session: tuple[DATestUser, UUID, str],
     db_session: Session,
 ) -> None:
-    """The proxy actually RPUSHes the announce onto real Redis.
-
-    Not the full SSE path (that needs a real LLM); the merger pipeline is
-    covered by ``backend/tests/unit/build/test_session_manager_merger.py``.
-    """
+    """The proxy RPUSHes the announce onto real Redis (not the full SSE path)."""
     api_user, session_id, pod_name = gated_session
 
     output_path = f"/tmp/curl_announce_{uuid4().hex[:8]}"
@@ -677,7 +592,6 @@ def test_sse_merger_emits_approval_requested_packet(
         f"{pending.approval_id}, got {popped}"
     )
 
-    # Unblock the parked curl so fixture teardown doesn't have to wake the gate.
     _submit_decision(
         api_user,
         pending.approval_id,
@@ -692,18 +606,13 @@ def test_body_too_large_returns_403(
     gated_session: tuple[DATestUser, UUID, str],
     db_session: Session,
 ) -> None:
-    """Body exceeding ``PARSER_MAX_BODY_BYTES`` (1 MiB) is rejected pre-match.
-
-    The gate rejects before the matcher runs, so no approval row is minted.
-    """
+    """Body exceeding ``PARSER_MAX_BODY_BYTES`` (1 MiB) is rejected pre-match, no row."""
     api_user, _, pod_name = gated_session
     user_id = UUID(api_user.id)
 
     output_path = f"/tmp/curl_oversize_{uuid4().hex[:8]}"
     body_path = f"/tmp/body_oversize_{uuid4().hex[:8]}.json"
-    # Generate the 1.5 MiB body in-pod -- inlining it through pod_exec_async
-    # would push the full payload into the apiserver's exec URL query params and
-    # trip a 431 Request Header Fields Too Large at the websocket handshake.
+    # Generate the body in-pod; inlining it would trip a 431 at the exec websocket handshake.
     pod_exec(
         k8s_client,
         pod_name,
@@ -758,14 +667,11 @@ def test_approval_requested_notification_is_created(
 
     pending = _wait_for_pending_approval(db_session, session_id)
 
-    # Poll under cluster load; the notification commits in the same transaction
-    # as the approval row.
     notif: Notification | None = None
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline:
         db_session.expire_all()
-        # dismissed=False so a stale notification from an earlier crashed test
-        # (same user) doesn't shadow this run's row.
+        # dismissed=False so a stale notification from an earlier test doesn't shadow this row.
         notif = (
             db_session.query(Notification)
             .filter(Notification.user_id == user_id)
@@ -787,14 +693,11 @@ def test_approval_requested_notification_is_created(
         f"notification.additional_data.approval_id should match "
         f"{pending.approval_id}, got: {notif.additional_data!r}"
     )
-    # Deep-link spec hardcoded (`/craft/v1?sessionId=<id>`) rather than
-    # imported.
     assert notif.additional_data.get("link") == f"/craft/v1?sessionId={session_id}", (
         f"notification.additional_data.link should deep-link to the session, "
         f"got: {notif.additional_data!r}"
     )
 
-    # Unblock the parked curl before fixture teardown.
     _submit_decision(
         api_user,
         pending.approval_id,
@@ -810,12 +713,7 @@ def test_post_decision_after_proxy_claimed_expired_returns_conflict(
     gated_session: tuple[DATestUser, UUID, str],
     db_session: Session,
 ) -> None:
-    """``submit_decision`` after the proxy already claimed EXPIRED → CONFLICT.
-
-    Exercises ``_existing_decision_response``'s CONFLICT path: the recorded
-    decision (EXPIRED) differs from the requested one (REJECTED). Slow: only K8s
-    coverage of the real wait-timeout claim race; waits the full ~180s.
-    """
+    """``submit_decision`` (REJECTED) after the proxy already claimed EXPIRED → CONFLICT."""
     api_user, session_id, pod_name = gated_session
 
     output_path = f"/tmp/curl_conflict_{uuid4().hex[:8]}"
@@ -830,7 +728,6 @@ def test_post_decision_after_proxy_claimed_expired_returns_conflict(
 
     pending = _wait_for_pending_approval(db_session, session_id)
 
-    # Wait out the park window so the proxy claims EXPIRED.
     status_code, body = wait_for_pod_exec_output(
         k8s_client, pod_name, output_path, timeout_s=_WAIT_TIMEOUT_S_SPEC + 30
     )
@@ -839,7 +736,6 @@ def test_post_decision_after_proxy_claimed_expired_returns_conflict(
     )
     _assert_403_error_code(body, "not_authorized")
 
-    # Confirm the row is EXPIRED before we submit.
     db_session.expire_all()
     refreshed = db_session.get(ActionApproval, pending.approval_id)
     assert refreshed is not None
@@ -863,19 +759,15 @@ def test_unidentified_sandbox_403_from_non_sandbox_pod(
     k8s_client: client.CoreV1Api,
     gated_session: tuple[DATestUser, UUID, str],  # noqa: ARG001 — for fixture chain
 ) -> None:
-    """A pod in the sandbox namespace without the managed-by label is rejected.
+    """A pod in the sandbox namespace without the managed-by label → 403 ``unidentified_sandbox``.
 
-    Such a pod isn't in the informer cache, so the gate returns 403
-    ``unidentified_sandbox`` before matcher logic runs. We hand-build a minimal
-    curl pod (the standard helpers would attach the managed-by label) pointed at
-    the proxy's pod IP and read its logs.
+    Such a pod isn't in the informer cache, so the gate rejects before matcher logic.
     """
     rogue_pod_name = f"rogue-curl-{uuid4().hex[:8]}"
     proxy_ip = _find_proxy_pod_ip(k8s_client)
     proxy_url = f"http://{proxy_ip}:{SANDBOX_PROXY_PORT}"
 
-    # ``-k`` (no proxy CA installed); the gate fires on identity before any
-    # upstream TLS, so the response still comes from the proxy.
+    # -k: no proxy CA; the gate fires on identity before any upstream TLS.
     curl_argv = [
         "curl",
         "-sS",
@@ -901,8 +793,7 @@ def test_unidentified_sandbox_403_from_non_sandbox_pod(
         metadata=client.V1ObjectMeta(
             name=rogue_pod_name,
             namespace=SANDBOX_NAMESPACE,
-            # No managed-by / sandbox-id labels — that's the point: the informer
-            # cache won't have an entry for this pod IP.
+            # No managed-by / sandbox-id labels — the informer cache won't know this pod IP.
             labels={"app": "rogue-test"},
         ),
         spec=client.V1PodSpec(
@@ -919,7 +810,7 @@ def test_unidentified_sandbox_403_from_non_sandbox_pod(
 
     k8s_client.create_namespaced_pod(namespace=SANDBOX_NAMESPACE, body=pod_spec)
     try:
-        # curl exits 0 even on HTTP errors, so we expect Succeeded.
+        # curl exits 0 even on HTTP errors.
         deadline = time.monotonic() + 90
         phase = ""
         while time.monotonic() < deadline:

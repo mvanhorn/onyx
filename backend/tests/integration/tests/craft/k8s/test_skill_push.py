@@ -1,8 +1,4 @@
-"""Skill API push tests in the full Craft k8s integration lane.
-
-Runs against real API/web/Celery/backing services, sandbox proxy, and sandbox
-pods from the Helm-installed kind stack.
-"""
+"""Skill API push tests in the Craft k8s integration lane."""
 
 from __future__ import annotations
 
@@ -51,7 +47,6 @@ pytestmark = [
         SANDBOX_BACKEND != SandboxBackend.KUBERNETES,
         reason="K8s tests require SANDBOX_BACKEND=kubernetes; run in the dedicated K8s CI job.",
     ),
-    # Snapshot/restore the skill tables around each test (see k8s_db_fixtures).
     pytest.mark.craft_skill_isolation,
 ]
 
@@ -172,9 +167,6 @@ def user_group_factory(
             UserGroupManager.delete(group, k8s_admin_user)
 
 
-# Low-level DB row factories for TestSkillPushLowLevel.
-
-
 def _make_db_group(db_session: Session, name: str) -> UserGroup:
     group = UserGroup(name=name)
     db_session.add(group)
@@ -192,7 +184,6 @@ def _make_private_cc_pair(
     source: DocumentSource,
     group: UserGroup,
 ) -> ConnectorCredentialPair:
-    """A PRIVATE Connector/Credential/cc_pair trio visible only via ``group``."""
     suffix = uuid4().hex[:6]
     connector = Connector(
         name=f"cs-{source.value}-{suffix}",
@@ -256,7 +247,6 @@ def _seed_custom_skill(
     body: str,
     group: UserGroup | None = None,
 ) -> Skill:
-    """Create a custom ``Skill`` row + its FileStore bundle (no HTTP)."""
     import hashlib
 
     from onyx.configs.constants import FileOrigin
@@ -306,7 +296,6 @@ def db_group_factory(
     db_session: Session,
     tenant_context: None,  # noqa: ARG001
 ) -> Generator[Callable[[str], UserGroup], None, None]:
-    """Committed DB ``UserGroup`` rows; memberships + groups removed on teardown."""
     group_ids: list[int] = []
 
     def _create(name: str) -> UserGroup:
@@ -331,7 +320,6 @@ def db_group_factory(
 
 
 def _orm_user(db_session: Session, api_user: DATestUser) -> User:
-    """The committed ``User`` ORM row for an API-provisioned test user."""
     db_session.expire_all()
     row = db_session.get(User, UUID(api_user.id))
     assert row is not None, f"No User row for API user {api_user.id}"
@@ -339,7 +327,6 @@ def _orm_user(db_session: Session, api_user: DATestUser) -> User:
 
 
 def _api_sandbox_id(db_session: Session, api_user: DATestUser) -> UUID:
-    """The provisioned sandbox id for an API-provisioned test user."""
     db_session.expire_all()
     row = db_session.query(Sandbox).filter(Sandbox.user_id == UUID(api_user.id)).one()
     return row.id
@@ -539,14 +526,7 @@ class TestSkillPush:
 
 
 class TestSkillPushLowLevel:
-    """Behaviours that need control the admin API does not expose.
-
-    These drive ``push_skill_to_affected_sandboxes`` / ``hydrate_sandbox_skills``
-    directly against real provisioned pods, mutating committed DB rows
-    (sandbox status, connector visibility, built-in skill rows) to set up the
-    scenario. Provisioning still goes through the deployed API so each pod has
-    the DB rows the push pipeline resolves against.
-    """
+    """Push/hydrate behaviours that need control the admin API does not expose."""
 
     def test_push_skips_sleeping_sandboxes(
         self,
@@ -571,8 +551,6 @@ class TestSkillPushLowLevel:
 
         push_skill_to_affected_sandboxes(skill, db_session)
 
-        # Pod exists (we provisioned it) but the push must not have written the
-        # managed/skills tree for a non-RUNNING sandbox.
         assert workspace.exists()
         assert not _skills_dir(workspace).exists()
 
@@ -609,11 +587,6 @@ class TestSkillPushLowLevel:
         running_sandbox: Callable[..., SandboxHandle],
         db_group_factory: Callable[[str], UserGroup],
     ) -> None:
-        """Each user's company-search SKILL.md reflects only connectors they can
-        access. Baseline-diff approach: hydrate BEFORE creating PRIVATE cc_pairs
-        (baseline), then again AFTER. The diff isolates our cc_pairs from any
-        PUBLIC ones leaked by other tests.
-        """
         handle = running_sandbox()
 
         _reset_built_in_skill_row(db_session, built_in_skill_id="company-search")
@@ -633,7 +606,6 @@ class TestSkillPushLowLevel:
         sandbox_a = _api_sandbox_id(db_session, api_user_a)
         sandbox_b = _api_sandbox_id(db_session, api_user_b)
 
-        # Baseline: hydrate with no PRIVATE cc_pairs for these users.
         hydrate_sandbox_skills(sandbox_id=sandbox_a, user=user_a, db_session=db_session)
         hydrate_sandbox_skills(sandbox_id=sandbox_b, user=user_b, db_session=db_session)
         baseline_a = set(
@@ -643,26 +615,22 @@ class TestSkillPushLowLevel:
             _skill_file_path(ws_b, "company-search").read_text().splitlines()
         )
 
-        # Create PRIVATE cc_pairs, each linked to one group only.
         _make_private_cc_pair(db_session, DocumentSource.SLACK, group_a)
         _make_private_cc_pair(db_session, DocumentSource.GOOGLE_DRIVE, group_b)
         db_session.commit()
 
-        # Re-hydrate.
         hydrate_sandbox_skills(sandbox_id=sandbox_a, user=user_a, db_session=db_session)
         hydrate_sandbox_skills(sandbox_id=sandbox_b, user=user_b, db_session=db_session)
         after_a = set(_skill_file_path(ws_a, "company-search").read_text().splitlines())
         after_b = set(_skill_file_path(ws_b, "company-search").read_text().splitlines())
 
-        # Lines each user GAINED (diff cancels out leaked PUBLIC cc_pairs).
+        # Diff against baseline to cancel out PUBLIC cc_pairs leaked by other tests.
         gained_a = after_a - baseline_a
         gained_b = after_b - baseline_b
 
-        # User A gained their PRIVATE source, not user B's.
         assert any("slack" in line for line in gained_a)
         assert not any("google_drive" in line for line in gained_a)
 
-        # User B gained their PRIVATE source, not user A's.
         assert any("google_drive" in line for line in gained_b)
         assert not any("slack" in line for line in gained_b)
 
@@ -676,28 +644,24 @@ class TestSkillPushLowLevel:
     ) -> None:
         handle = running_sandbox()
 
-        # Build a synthetic built-in skill source tree with a mix of files
-        # the exclusion rule should keep IN and files it must keep OUT.
         slug = f"excl-builtin-{uuid4().hex[:6]}"
         skills_root = tmp_path / "builtin_src"
         source_dir = skills_root / slug
         source_dir.mkdir(parents=True)
 
-        # In: SKILL.md + a vanilla script.
+        # Files the exclusion rule must keep IN.
         (source_dir / "SKILL.md").write_text(
             f"---\nname: {slug}\ndescription: exclusion test\n---\n# body\n"
         )
         (source_dir / "script.py").write_text("print('hello')\n")
 
-        # Out: template file (rendered separately), dotfile, __pycache__.
+        # Files the exclusion rule must keep OUT.
         (source_dir / "notes.template").write_text("templated stuff\n")
         (source_dir / ".hidden").write_text("secret\n")
         pycache = source_dir / "__pycache__"
         pycache.mkdir()
         (pycache / "foo.pyc").write_bytes(b"\x00\x01")
 
-        # source_dir is computed as BUILTIN_SKILLS_PATH/<id>; redirect the root
-        # at our synthetic tree so the definition resolves to source_dir.
         monkeypatch.setattr(built_in_module, "BUILTIN_SKILLS_PATH", skills_root)
         monkeypatch.setitem(
             built_in_module.BUILT_IN_SKILLS,
@@ -722,6 +686,4 @@ class TestSkillPushLowLevel:
         assert "notes.template" not in names_present
         assert ".hidden" not in names_present
         assert "foo.pyc" not in names_present
-
-        # And the __pycache__ subdir was never materialised.
         assert not (skill_dir / "__pycache__").exists()

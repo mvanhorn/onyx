@@ -1,8 +1,4 @@
-"""Interactive message API tests in the full Craft k8s integration lane.
-
-Runs against real API/web/Celery/backing services, sandbox proxy, and sandbox
-pods from the Helm-installed kind stack.
-"""
+"""Interactive message API tests in the Craft k8s integration lane."""
 
 from __future__ import annotations
 
@@ -71,8 +67,7 @@ def test_send_message_api_runs_real_celery_turn(
     api_user = UserManager.create(name=f"craft-k8s-message-{uuid4().hex[:8]}")
     sandbox_id: UUID | None = None
     try:
-        # Pin the cheap tier explicitly: with no model the Build path uses the
-        # provider-type recommended default (gpt-5.5), not the seeded gpt-5-mini.
+        # Pin the cheap model; the Build path defaults to gpt-5.5 otherwise.
         session = BuildSessionManager.create(
             api_user,
             headless=True,

@@ -1,8 +1,4 @@
-"""Fixtures for build mode tests.
-
-See ``docs/craft/tests/coverage-and-overview.md`` Part V for the contract these fixtures
-honour and the broader test layer model.
-"""
+"""Fixtures for build mode tests."""
 
 from __future__ import annotations
 
@@ -52,32 +48,8 @@ from tests.common.craft.skill_table_isolation import restore_skill_tables
 from tests.common.craft.skill_table_isolation import snapshot_skill_tables
 from tests.common.craft.stubs import StubSandboxManager
 
-# ---------------------------------------------------------------------------
-# Skill-table isolation
-# ---------------------------------------------------------------------------
-#
-# These tests run against the shared ``public`` schema
-# (``POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE == "public"``) — the very schema a
-# self-hosted / local dev deployment uses. The fixtures and helpers below
-# commit ``Skill`` / ``ExternalApp`` rows directly and nothing rolled them back,
-# so every committed row leaked into the developer's live craft skill list (and
-# into the next test's view of the table). Tests also delete/mutate the
-# migration-seeded built-in rows (``pptx``, ``image-generation``,
-# ``company-search``), corrupting them for the live app.
-#
-# The ``db_helpers`` contract states "the surrounding test owns transaction
-# boundaries"; this autouse fixture is that boundary for the skill tables. It
-# snapshots their committed state before each test and restores it afterward,
-# so a run leaves these tables exactly as it found them (the canonical
-# built-ins on a freshly-migrated DB).
-
 
 def _best_effort_delete(model: type[Any], ids: Iterable[Any]) -> None:
-    """Delete rows by id on a fresh tenant session, swallowing errors.
-
-    For fixture teardown: a failed delete (e.g. an FK that doesn't cascade)
-    must not fail the test — at worst the row leaks, as it did before.
-    """
     ids = [i for i in ids if i is not None]
     if not ids:
         return
@@ -85,8 +57,6 @@ def _best_effort_delete(model: type[Any], ids: Iterable[Any]) -> None:
         token = CURRENT_TENANT_ID_CONTEXTVAR.set(POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE)
         try:
             with get_session_with_current_tenant() as session:
-                # Fail fast instead of hanging if another (uncommitted) test
-                # session still holds locks on these rows.
                 session.execute(text("SET lock_timeout = '10s'"))
                 for row_id in ids:
                     row = session.get(model, row_id)
@@ -104,26 +74,16 @@ def _isolate_skill_tables(
     db_session: Session,
     tenant_context: None,  # noqa: ARG001
 ) -> Generator[None, None, None]:
-    """Restore the skill tables to their pre-test state (see note above).
-
-    Shares the test's ``db_session`` so there is a single transaction holder —
-    no second connection that could block on row locks the test still holds.
-    """
+    """Snapshot the committed skill tables before each test, restore after."""
     snapshot = snapshot_skill_tables(db_session)
     yield
-    # Drop any uncommitted state a failing/early-exiting test left open before
-    # reconciling against the committed baseline.
     db_session.rollback()
     restore_skill_tables(db_session, snapshot)
 
 
 @pytest.fixture(scope="module", autouse=True)
 def _seed_default_llm_provider() -> Generator[None, None, None]:
-    """Seed a default LLM provider so the real provisioning path resolves one.
-
-    No-op (and no teardown) if the DB already has a default. The fake key is
-    never invoked — tests forward the resolved config to ``provision()`` only.
-    """
+    """Seed a default LLM provider (no-op if one exists); fake key, never invoked."""
     SqlEngine.init_engine(pool_size=10, max_overflow=5)
     token = CURRENT_TENANT_ID_CONTEXTVAR.set(POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE)
     seeded_name: str | None = None
@@ -166,7 +126,6 @@ def _seed_default_llm_provider() -> Generator[None, None, None]:
 
 @pytest.fixture(scope="function")
 def db_session() -> Generator[Session, None, None]:
-    """Create a database session for testing using the actual PostgreSQL database."""
     SqlEngine.init_engine(pool_size=10, max_overflow=5)
     with get_session_with_current_tenant() as session:
         yield session
@@ -174,7 +133,6 @@ def db_session() -> Generator[Session, None, None]:
 
 @pytest.fixture(scope="function")
 def tenant_context() -> Generator[None, None, None]:
-    """Set up tenant context for testing."""
     token = CURRENT_TENANT_ID_CONTEXTVAR.set(POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE)
     try:
         yield
@@ -187,8 +145,6 @@ def test_user(
     db_session: Session,
     tenant_context: None,  # noqa: ARG001
 ) -> Generator[User, None, None]:
-    """A committed test user; deleted on teardown (cascades its sandboxes,
-    sessions, and memberships)."""
     password_helper = PasswordHelper()
     user = User(
         id=uuid4(),
@@ -204,10 +160,7 @@ def test_user(
     db_session.commit()
     db_session.refresh(user)
     yield user
-    # Release any uncommitted locks the test left on this session (e.g. an
-    # ensure_sandbox_pat flush without commit) before the separate-session
-    # delete below — otherwise its DELETE deadlocks on rows that cascade from
-    # this user, since db_session (the lock holder) only tears down later (LIFO).
+    # Release uncommitted locks before the separate-session delete cascades from this user.
     db_session.rollback()
     _best_effort_delete(User, [user.id])
 
@@ -218,7 +171,6 @@ def build_session(
     test_user: User,
     tenant_context: None,  # noqa: ARG001
 ) -> BuildSession:
-    """Create a test build session."""
     session = BuildSession(
         id=uuid4(),
         user_id=test_user.id,
@@ -237,19 +189,13 @@ def sandbox(
     test_user: User,
     tenant_context: None,  # noqa: ARG001
 ) -> Callable[..., Sandbox]:
-    """Factory: create a ``Sandbox`` row for a user.
-
-    Default owner is ``test_user``; default status is RUNNING. Pass ``user`` or
-    ``status`` to override. Multiple calls (with distinct users) yield distinct
-    rows.
-    """
+    """Factory: create a ``Sandbox`` row for a user (default owner test_user, status RUNNING)."""
 
     def _make(
         user: User | None = None,
         status: SandboxStatus = SandboxStatus.RUNNING,
     ) -> Sandbox:
         owner = user or test_user
-        # create_sandbox__no_commit starts at PROVISIONING; move to the asked status.
         row = create_sandbox__no_commit(db_session=db_session, user_id=owner.id)
         if status != SandboxStatus.PROVISIONING:
             update_sandbox_status__no_commit(db_session, row.id, status)
@@ -267,12 +213,7 @@ def build_session_with_user(
     sandbox: Callable[..., Sandbox],
     tenant_context: None,  # noqa: ARG001
 ) -> Callable[..., BuildSession]:
-    """Factory: create a ``BuildSession`` tied to a user (and optional sandbox).
-
-    Distinct from the existing ``build_session`` fixture (which is a single
-    row, not a factory) because tests in Part V want to create multiple
-    sessions per test.
-    """
+    """Factory: create a ``BuildSession`` tied to a user (and optional sandbox)."""
 
     def _make(
         user: User | None = None,
@@ -312,14 +253,7 @@ def seeded_skill(
     request: pytest.FixtureRequest,
     tenant_context: None,  # noqa: ARG001
 ) -> Callable[..., Skill]:
-    """Factory: create a ``Skill`` row + its bundle in the file store.
-
-    Convenience wrapper over the admin-skills create path. Tests that exercise
-    the HTTP boundary should still go through the admin API; this factory is
-    for tests that need a Skill row to be **present** without making HTTP
-    calls. The Skill row is reclaimed by ``_isolate_skill_tables``; the bundle
-    blob is deleted on teardown here.
-    """
+    """Factory: create a ``Skill`` row + its bundle in the file store."""
     file_store = get_default_file_store()
     file_store.initialize()
     bundle_file_ids: list[str] = []
@@ -382,22 +316,12 @@ def seeded_skill(
 
 @pytest.fixture(scope="function")
 def stub_sandbox_manager() -> StubSandboxManager:
-    """Return a fresh ``StubSandboxManager`` per test."""
     return StubSandboxManager()
 
 
 @pytest.fixture(scope="function")
 def failing_sandbox_manager() -> Callable[..., StubSandboxManager]:
-    """Factory variant: pre-configure a stub with a failure-injection map.
-
-    Example
-    -------
-    ::
-
-        stub = failing_sandbox_manager(
-            fail_on={sandbox_id: FatalWriteError("nope")}
-        )
-    """
+    """Factory: a stub pre-configured with a ``fail_on`` failure-injection map."""
 
     def _make(
         fail_on: dict[UUID, Exception] | None = None,
@@ -417,14 +341,7 @@ def session_manager_with_stub(
     stub_sandbox_manager: StubSandboxManager,
     monkeypatch: pytest.MonkeyPatch,
 ) -> SessionManager:
-    """``SessionManager`` bound to the stub sandbox backend.
-
-    Patches both ``session.manager.get_sandbox_manager`` (which
-    ``SessionManager.__init__`` captures into ``self._sandbox_manager`` at
-    construction time) AND ``sandbox.factory._sandbox_manager_instance`` so any
-    deferred lookup also lands on the stub. The LLM lookup runs for real
-    against the provider from ``_seed_default_llm_provider``.
-    """
+    """``SessionManager`` bound to the stub sandbox backend (patches both lookup sites)."""
     monkeypatch.setattr(
         "onyx.server.features.build.session.manager.get_sandbox_manager",
         lambda: stub_sandbox_manager,
@@ -434,6 +351,5 @@ def session_manager_with_stub(
         stub_sandbox_manager,
     )
     sm = SessionManager(db_session)
-    # Sanity: SessionManager captured the stub at construction.
     assert sm._sandbox_manager is stub_sandbox_manager
     return sm

@@ -1,8 +1,4 @@
-"""Session provisioning API tests in the full Craft k8s integration lane.
-
-Runs against real API/web/Celery/backing services, sandbox proxy, and sandbox
-pods from the Helm-installed kind stack.
-"""
+"""Session provisioning API tests in the Craft k8s integration lane."""
 
 from __future__ import annotations
 

@@ -1,14 +1,4 @@
-"""File ops security boundary tests (integration / HTTP boundary half).
-
-Pins the path-traversal, hidden-entry, cross-user, and content-type rules
-across the build session file-ops endpoints (list / read / delete /
-download_artifact / download_directory / pptx-preview / export-docx).
-
-Most tests only need *a* valid session to exercise rejection behavior, so they
-reuse the module-scoped ``shared_session``. The two upload-stats tests assert on
-exact ``attachments`` contents and the cross-user test needs a second user, so
-those provision their own session.
-"""
+"""File ops security boundary tests (HTTP boundary half)."""
 
 from __future__ import annotations
 
@@ -23,10 +13,6 @@ from tests.integration.common_utils.http_client import client
 from tests.integration.common_utils.managers.build_session import BuildSessionManager
 from tests.integration.common_utils.test_models import DATestUser
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
 
 def _create_session_id(user: DATestUser) -> UUID:
     session = BuildSessionManager.create(user)
@@ -34,11 +20,6 @@ def _create_session_id(user: DATestUser) -> UUID:
 
 
 def _create_session_with_sandbox(user: DATestUser) -> tuple[UUID, UUID]:
-    """Create a session and return ``(session_id, sandbox_id)``.
-
-    Tests that seed real files at the session workspace root need the sandbox id
-    to drive ``sandbox_manager.write_sandbox_file`` directly.
-    """
     session = BuildSessionManager.create(user)
     sandbox = session["sandbox"]
     assert sandbox is not None, "session create did not return a sandbox"
@@ -50,9 +31,6 @@ def _files_url(session_id: UUID) -> str:
 
 
 def _delete_file_url(session_id: UUID, path: str) -> str:
-    # ``path`` is intentionally not URL-encoded by some tests so that the
-    # raw bytes reach the server; FastAPI's ``{path:path}`` matcher accepts
-    # additional slashes but special chars need encoding by the caller.
     return f"{API_SERVER_URL}/build/sessions/{session_id}/files/{path}"
 
 
@@ -73,27 +51,15 @@ def _export_docx_url(session_id: UUID, path: str) -> str:
 
 
 def _seed_file(user: DATestUser, session_id: UUID, name: str = "seed.txt") -> str:
-    """Upload a file so the session has at least one attachment for read/delete tests."""
     body = BuildSessionManager.upload_file(
         user, session_id, filename=name, content=b"seed-content"
     )
     return str(body["path"])
 
 
-# ---------------------------------------------------------------------------
-# list_directory
-# ---------------------------------------------------------------------------
-
-
 def test_list_directory_rejects_path_traversal(
     shared_session: tuple[DATestUser, UUID],
 ) -> None:
-    """GET /files?path=../etc must not leak content from outside the sandbox.
-
-    The sandbox manager sanitizes the path (strips ``..``) which resolves
-    to a non-existent path within the session — returning 200 with empty
-    entries. An explicit 403 is also acceptable.
-    """
     owner, session_id = shared_session
     response = client.get(
         _files_url(session_id),
@@ -103,20 +69,12 @@ def test_list_directory_rejects_path_traversal(
     )
     assert response.status_code in (200, 403)
     if response.status_code == 200:
-        # No leaked entries from outside the sandbox
         assert response.json()["entries"] == []
 
 
 def test_list_directory_returns_200_for_missing_dir(
     shared_session: tuple[DATestUser, UUID],
 ) -> None:
-    """GET /files?path=does-not-exist returns 200 with an empty entries list.
-
-    Non-traversal paths that don't exist on disk are caught by the sandbox
-    manager as ``ValueError("Not a directory: ...")``. The session manager
-    treats all non-traversal ValueErrors as "nothing to show" and returns an
-    empty ``DirectoryListing`` (200).
-    """
     owner, session_id = shared_session
     response = client.get(
         _files_url(session_id),
@@ -132,16 +90,8 @@ def test_list_directory_returns_200_for_missing_dir(
 def test_list_directory_returns_empty_when_workspace_missing(
     shared_session: tuple[DATestUser, UUID],
 ) -> None:
-    """When the sandbox workspace itself is missing, list_directory returns 200 + empty.
-
-    Pins the manager.py:2179-2182 behaviour: a missing workspace short-circuits
-    to an empty listing rather than surfacing as 404.
-    """
     owner, session_id = shared_session
 
-    # Empty path = workspace root. A freshly-created session may not have its
-    # workspace loaded into the sandbox yet; either way the endpoint must not
-    # 404 on a path that's not a traversal attempt.
     response = client.get(
         _files_url(session_id),
         headers=owner.headers,
@@ -153,21 +103,9 @@ def test_list_directory_returns_empty_when_workspace_missing(
     assert isinstance(body["entries"], list)
 
 
-# ---------------------------------------------------------------------------
-# read_file (via artifact download — the build router exposes reads through
-# the same /artifacts/{path} endpoint)
-# ---------------------------------------------------------------------------
-
-
 def test_read_file_rejects_path_traversal(
     shared_session: tuple[DATestUser, UUID],
 ) -> None:
-    """Downloading a path-traversal artifact must not leak external files.
-
-    The exact status code depends on whether the sandbox manager rejects
-    (403) or normalizes-and-misses (400/404) — either is acceptable as
-    long as no file content escapes the sandbox.
-    """
     owner, session_id = shared_session
     response = client.get(
         _artifact_url(session_id, "..%2Fetc%2Fpasswd"),
@@ -177,21 +115,9 @@ def test_read_file_rejects_path_traversal(
     assert response.status_code in (400, 403, 404)
 
 
-# ---------------------------------------------------------------------------
-# delete_file
-# ---------------------------------------------------------------------------
-
-
 def test_delete_file_rejects_path_traversal(
     shared_session: tuple[DATestUser, UUID],
 ) -> None:
-    """DELETE with a path-traversal segment must not delete files outside the sandbox.
-
-    The HTTP routing layer may collapse ``..`` before the handler runs
-    (resulting in 404 for a missing file), or the sandbox manager may
-    detect ``..`` and reject explicitly (403). Either is acceptable as
-    long as 204 (success) is NOT returned.
-    """
     owner, session_id = shared_session
     response = client.delete(
         _delete_file_url(session_id, "attachments/../../etc/passwd"),
@@ -204,11 +130,6 @@ def test_delete_file_rejects_path_traversal(
 def test_delete_file_rejects_url_encoded_traversal(
     shared_session: tuple[DATestUser, UUID],
 ) -> None:
-    """DELETE /files/%2e%2e/etc returns 403 (URL-encoded ``..`` still rejected).
-
-    Starlette decodes ``%2e%2e`` to ``..`` before the handler runs, so the
-    sandbox manager's ``..`` regex fires and the API maps the error to 403.
-    """
     owner, session_id = shared_session
     response = client.delete(
         _delete_file_url(session_id, "attachments/%2e%2e/etc/passwd"),
@@ -225,15 +146,7 @@ def test_delete_file_rejects_url_encoded_traversal(
 def test_delete_file_rejects_shell_metachars(
     shared_session: tuple[DATestUser, UUID], metachar: str
 ) -> None:
-    """Shell metacharacters in the delete path are rejected with 400.
-
-    The sandbox manager's shell-metacharacter regex raises
-    ``ValueError("...disallowed characters...")``, which does not contain
-    "path traversal" so the API's catch-all maps it to 400.
-    """
     owner, session_id = shared_session
-    # Embed the metacharacter into an otherwise innocuous path. URL-encode so
-    # that special chars (e.g. ``;``, ``&``, ``$``) survive routing intact.
     encoded = quote(f"attachments/foo{metachar}bar.txt", safe="/")
     response = client.delete(
         f"{API_SERVER_URL}/build/sessions/{session_id}/files/{encoded}",
@@ -246,14 +159,7 @@ def test_delete_file_rejects_shell_metachars(
 def test_delete_file_rejects_null_byte(
     shared_session: tuple[DATestUser, UUID],
 ) -> None:
-    """A NUL byte in the delete path is rejected with 403.
-
-    Starlette decodes ``%00`` to ``\\x00``. The sandbox manager's null-byte
-    check raises ``ValueError("...path traversal...")``, mapped to 403.
-    """
     owner, session_id = shared_session
-    # ``%00`` is the URL-encoded NUL byte. requests will pass it through
-    # raw so the server sees the actual byte.
     response = client.delete(
         f"{API_SERVER_URL}/build/sessions/{session_id}/files/attachments/foo%00bar.txt",
         headers=owner.headers,
@@ -262,19 +168,9 @@ def test_delete_file_rejects_null_byte(
     assert response.status_code == 403
 
 
-# ---------------------------------------------------------------------------
-# download_artifact (path traversal + opencode.json hiding)
-# ---------------------------------------------------------------------------
-
-
 def test_download_artifact_rejects_path_traversal(
     shared_session: tuple[DATestUser, UUID],
 ) -> None:
-    """GET /artifacts/..%2Fetc must not leak content from outside the sandbox.
-
-    Sandbox manager either rejects (403) or normalizes-and-misses (400/404)
-    — both prevent escape; only a 2xx with external content would be a bug.
-    """
     owner, session_id = shared_session
     response = client.get(
         _artifact_url(session_id, "..%2F..%2Fetc%2Fpasswd"),
@@ -284,27 +180,9 @@ def test_download_artifact_rejects_path_traversal(
     assert response.status_code in (400, 403, 404)
 
 
-# ---------------------------------------------------------------------------
-# Upload stats (file count + byte total under the attachments dir)
-# ---------------------------------------------------------------------------
-
-
 def test_upload_stats_empty_session_has_no_attachments(
     admin_user: DATestUser,
 ) -> None:
-    """A fresh session reports no attachments.
-
-    Restores the ``get_upload_stats`` empty-case coverage (formerly the
-    ext-dep ``test_get_upload_stats_empty`` against the K8s pod). There is
-    no HTTP endpoint surfacing the raw ``(file_count, total_size)`` tuple —
-    ``get_upload_stats`` is only an internal upload gatekeeper — so we pin
-    its observable surface: an empty session lists zero files under the
-    ``attachments`` directory, which is exactly what the stat's
-    ``find -type f`` walks.
-
-    Needs an untouched session (the shared one accumulates seed files), so it
-    provisions its own.
-    """
     session_id = _create_session_id(admin_user)
 
     listing = BuildSessionManager.list_files(admin_user, session_id, path="attachments")
@@ -313,21 +191,10 @@ def test_upload_stats_empty_session_has_no_attachments(
 
 
 def test_upload_stats_reflect_uploaded_files(admin_user: DATestUser) -> None:
-    """After N uploads the attachments dir lists N files at their byte sizes.
-
-    Restores the ``get_upload_stats`` with-files coverage (formerly the
-    ext-dep ``test_get_upload_stats_with_files``). Uploading two files of
-    distinct known sizes and reading them back through the listing
-    exercises the same on-disk attachments tree that the stat counts +
-    sums, end-to-end through the real sandbox manager.
-
-    Asserts on exact ``attachments`` contents, so it provisions its own
-    session rather than sharing.
-    """
     session_id = _create_session_id(admin_user)
 
-    first = b"hello"  # 5 bytes
-    second = b"world!"  # 6 bytes
+    first = b"hello"
+    second = b"world!"
     BuildSessionManager.upload_file(
         admin_user, session_id, filename="file1.txt", content=first
     )
@@ -342,20 +209,9 @@ def test_upload_stats_reflect_uploaded_files(admin_user: DATestUser) -> None:
     assert sizes_by_name == {"file1.txt": len(first), "file2.txt": len(second)}
 
 
-# ---------------------------------------------------------------------------
-# download_directory zip
-# ---------------------------------------------------------------------------
-
-
 def test_download_directory_zip_respects_traversal_rules(
     shared_session: tuple[DATestUser, UUID],
 ) -> None:
-    """download-directory returns 404 for a traversal path.
-
-    ``session_manager.download_directory`` calls ``sandbox_manager.list_directory``
-    which sanitises ``..`` away.  The resulting path doesn't exist on disk, so
-    the manager catches the ``ValueError`` and returns ``None`` -> 404.
-    """
     owner, session_id = shared_session
     response = client.get(
         _download_directory_url(session_id, "..%2Fetc"),
@@ -365,15 +221,9 @@ def test_download_directory_zip_respects_traversal_rules(
     assert response.status_code == 404
 
 
-# ---------------------------------------------------------------------------
-# pptx-preview / export-docx content-type checks
-# ---------------------------------------------------------------------------
-
-
 def test_pptx_preview_rejects_non_pptx(
     shared_session: tuple[DATestUser, UUID],
 ) -> None:
-    """pptx-preview returns 400 for a .docx file."""
     owner, session_id = shared_session
     response = client.get(
         _pptx_preview_url(session_id, "outputs/report.docx"),
@@ -386,10 +236,8 @@ def test_pptx_preview_rejects_non_pptx(
 def test_export_docx_rejects_non_md(
     shared_session: tuple[DATestUser, UUID],
 ) -> None:
-    """export-docx returns 400 for a .txt file."""
     owner, session_id = shared_session
-    # Seed an actual .txt file so the endpoint reaches the extension check
-    # rather than short-circuiting on "file not found".
+    # Seed a real .txt so the endpoint reaches the extension check, not "not found".
     seed_path = _seed_file(owner, session_id, name="notes.txt")
     response = client.get(
         _export_docx_url(session_id, seed_path),
@@ -399,21 +247,9 @@ def test_export_docx_rejects_non_md(
     assert response.status_code == 400
 
 
-# ---------------------------------------------------------------------------
-# Hidden-entry filtering + opencode.json hiding (real files in the sandbox)
-# ---------------------------------------------------------------------------
-
-
 def test_download_artifact_hides_opencode_json(
     admin_user: DATestUser,
 ) -> None:
-    """Direct download of ``opencode.json`` returns 404 even when the file exists.
-
-    ``download_artifact`` short-circuits on the ``opencode.json`` filename
-    before reading anything, so the file is invisible to the artifact endpoint.
-    We write a real ``opencode.json`` into the session workspace root via the
-    sandbox manager, then confirm the download is refused.
-    """
     session_id, sandbox_id = _create_session_with_sandbox(admin_user)
     get_sandbox_manager().write_sandbox_file(
         sandbox_id,
@@ -432,21 +268,10 @@ def test_download_artifact_hides_opencode_json(
 def test_list_directory_filters_hidden_entries(
     admin_user: DATestUser,
 ) -> None:
-    """``opencode.json``, ``.env`` and other HIDDEN_PATTERNS entries are never
-    surfaced by the list endpoint.
-
-    The hidden filter lives in ``SessionManager.list_directory`` (it drops
-    HIDDEN_PATTERNS names and any dotfile from the raw sandbox listing). We seed
-    a mix of hidden and visible files as *real* files at the session workspace
-    root, then assert only the visible ones survive -- proving the filter is
-    exercised against a genuine sandbox listing rather than a stubbed one.
-    """
     session_id, sandbox_id = _create_session_with_sandbox(admin_user)
     manager = get_sandbox_manager()
 
-    # Hidden by name (HIDDEN_PATTERNS) or by leading dot.
     hidden_names = {".venv/keep", "node_modules/keep", "opencode.json", ".env"}
-    # Visible files that must survive the filter.
     visible_names = {"alpha.txt", "beta.txt"}
 
     for rel in hidden_names | visible_names:
@@ -459,19 +284,16 @@ def test_list_directory_filters_hidden_entries(
     listing = BuildSessionManager.list_files(admin_user, session_id)
     names = {entry["name"] for entry in listing.get("entries", [])}
 
-    # No hidden directory/file leaks through.
     assert ".venv" not in names
     assert "node_modules" not in names
     assert "opencode.json" not in names
     assert ".env" not in names
-    # The visible files survive (proves the filter isn't just returning empty).
     assert visible_names <= names
 
 
 def test_cross_user_file_access_returns_404(
     admin_user: DATestUser, basic_user: DATestUser
 ) -> None:
-    """User A asking for User B's session via any file-op endpoint sees 404."""
     foreign_session_id = _create_session_id(basic_user)
 
     response = client.get(

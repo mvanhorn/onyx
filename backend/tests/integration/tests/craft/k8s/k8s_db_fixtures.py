@@ -1,9 +1,4 @@
-"""K8s-only Craft database fixtures.
-
-These exist for setup/cleanup and for assertions that currently have no API
-surface. Stub managers and method-level row factories live in
-``tests.external_dependency_unit.craft.conftest`` for external-dependency unit tests.
-"""
+"""K8s-only Craft database fixtures."""
 
 from __future__ import annotations
 
@@ -19,9 +14,7 @@ from shared_configs.contextvars import CURRENT_TENANT_ID_CONTEXTVAR
 from tests.common.craft.skill_table_isolation import restore_skill_tables
 from tests.common.craft.skill_table_isolation import snapshot_skill_tables
 
-# Test modules that mutate the skill tables mark themselves with
-# ``pytestmark = pytest.mark.craft_skill_isolation`` so the autouse fixture below
-# snapshots/restores those tables around each test.
+# Modules opt into skill-table snapshot/restore via this marker.
 _SKILL_ISOLATION_MARKER = "craft_skill_isolation"
 
 

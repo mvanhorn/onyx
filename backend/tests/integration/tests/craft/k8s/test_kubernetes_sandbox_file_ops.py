@@ -1,19 +1,4 @@
-"""File-ops tests in the full Craft k8s integration lane.
-
-Product file behavior is exercised through ``/build/sessions`` HTTP endpoints
-against the Helm-installed API server. Direct manager calls below are limited
-to Kubernetes-only lifecycle/snapshot contracts that have no product endpoint.
-The lane runs with real API/web/Celery/backing services, sandbox proxy, and
-sandbox pods.
-
-Module is gated to the K8s CI lane via ``pytestmark`` (mirrors
-``test_kubernetes_sandbox.py``).
-
-Run with:
-
-    SANDBOX_BACKEND=kubernetes python -m dotenv -f .vscode/.env run -- \\
-        pytest backend/tests/integration/tests/craft/k8s/test_kubernetes_sandbox_file_ops.py -v
-"""
+"""Sandbox file-ops tests in the Craft k8s integration lane."""
 
 from __future__ import annotations
 
@@ -57,11 +42,6 @@ def _artifact_response(user: DATestUser, session_id: UUID, path: str) -> httpx.R
     )
 
 
-# ---------------------------------------------------------------------------
-# Health check
-# ---------------------------------------------------------------------------
-
-
 class TestHealthCheck:
     def test_health_check_returns_true_for_provisioned_sandbox(
         self,
@@ -88,8 +68,6 @@ class TestHealthCheck:
             )
             assert info.status == SandboxStatus.RUNNING
 
-            # Block until pod is healthy before terminating, otherwise the test
-            # races the pod-ready path.
             for _ in range(15):
                 if k8s_manager.health_check(sandbox_id, timeout=5.0):
                     break
@@ -106,11 +84,6 @@ class TestHealthCheck:
                 wait_for_pod_deletion(k8s_client, pod_name, SANDBOX_NAMESPACE)
 
 
-# ---------------------------------------------------------------------------
-# List directory
-# ---------------------------------------------------------------------------
-
-
 class TestListDirectory:
     def test_list_directory_api_returns_entries(
         self,
@@ -119,12 +92,8 @@ class TestListDirectory:
     ) -> None:
         handle = running_sandbox(with_session=True)
         assert handle.session_id is not None
-        # ``list_directory`` walks ``sessions/{id}/{path}`` with ``ls -laL``.
-        # The session root contains ``user_library`` (a symlink into the RO
-        # managed/ mount) which fails ``-L`` dereference and trips the
-        # function's ``ERROR_NOT_FOUND`` branch, so the contract in
-        # production is "list a subpath under outputs/" (the docstring's
-        # documented path). Seed + assert inside outputs/.
+        # Listing the session root fails ``ls -laL`` on the user_library symlink;
+        # list a subpath under outputs/ instead.
         outputs_dir = f"/workspace/sessions/{handle.session_id}/outputs"
         pod_exec(
             k8s_client,
@@ -142,11 +111,6 @@ class TestListDirectory:
         entry_names = {entry["name"] for entry in result["entries"]}
         assert "file.txt" in entry_names
         assert "subdir" in entry_names
-
-
-# ---------------------------------------------------------------------------
-# Read file
-# ---------------------------------------------------------------------------
 
 
 class TestReadFile:
@@ -173,11 +137,6 @@ class TestReadFile:
         assert result == b"Hello, World!"
 
 
-# ---------------------------------------------------------------------------
-# Delete file
-# ---------------------------------------------------------------------------
-
-
 class TestDeleteFile:
     def test_delete_file_api_removes_file(
         self,
@@ -199,16 +158,7 @@ class TestDeleteFile:
         assert response.status_code == 404
 
 
-# ---------------------------------------------------------------------------
-# Snapshot
-# ---------------------------------------------------------------------------
-
-
 class TestCreateSnapshot:
-    """The full snapshot/restore round-trip lives in test_snapshot_restore.py.
-    Here we pin the no-outputs short-circuit which the local manager could
-    not exercise."""
-
     def test_create_snapshot_returns_none_when_session_has_no_outputs(
         self,
         k8s_manager: KubernetesSandboxManager,
@@ -217,11 +167,8 @@ class TestCreateSnapshot:
     ) -> None:
         sandbox_id, session_id, pod_name = pool_session
 
-        # ``setup_session_workspace`` populates outputs/web/ with the Next.js
-        # scaffold, so a freshly-set-up session is never literally empty.
-        # Wipe the snapshot-eligible trees first to exercise the sidecar's
-        # ``status="empty"`` short-circuit. (managed/* lives outside the
-        # snapshot, so we don't need to clean it.)
+        # Wipe snapshot-eligible trees so the session is truly empty (setup
+        # scaffolds outputs/web/).
         session_root = f"/workspace/sessions/{session_id}"
         pod_exec(
             k8s_client,
@@ -238,18 +185,12 @@ class TestCreateSnapshot:
         assert result is None
 
 
-# ---------------------------------------------------------------------------
-# Terminate
-# ---------------------------------------------------------------------------
-
-
 class TestTerminate:
     def test_terminate_cleans_up_resources(
         self,
         k8s_manager: KubernetesSandboxManager,
         k8s_client: client.CoreV1Api,
     ) -> None:
-        """``terminate`` deletes the pod (no exception, no left-over pod)."""
         sandbox_id = uuid4()
         pod_name = k8s_manager._get_pod_name(sandbox_id)
         try:
@@ -272,11 +213,6 @@ class TestTerminate:
                 k8s_manager.terminate(sandbox_id)
             with suppress(Exception):
                 wait_for_pod_deletion(k8s_client, pod_name, SANDBOX_NAMESPACE)
-
-
-# ---------------------------------------------------------------------------
-# Upload file
-# ---------------------------------------------------------------------------
 
 
 class TestUploadFile:
@@ -347,10 +283,6 @@ class TestUploadFile:
         k8s_client: client.CoreV1Api,
         running_sandbox: Callable[..., SandboxHandle],
     ) -> None:
-        """First upload injects the attachments section into AGENTS.md;
-        subsequent uploads don't duplicate it. Pins
-        ``_ensure_agents_md_attachments_section``.
-        """
         handle = running_sandbox(with_session=True)
         assert handle.session_id is not None
         pod_name = handle.manager._get_pod_name(handle.sandbox_id)

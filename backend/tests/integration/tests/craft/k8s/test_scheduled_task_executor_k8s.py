@@ -1,13 +1,4 @@
-"""Scheduled-task executor wake-failure contract in the Craft k8s lane.
-
-Drives the real ``run_scheduled_task_logic`` end-to-end against the cluster
-Postgres and a real ``KubernetesSandboxManager`` (via ``SessionManager``).
-
-Scope: the executor's wake-failure contract only — when
-``SessionManager.ensure_sandbox_running`` raises, the run must be marked
-``FAILED`` with ``error_class=sandbox_wake_failed``. Dispatcher concurrency and
-the stuck-run sweeper are backend-agnostic and stay in the ext-dep lane.
-"""
+"""Scheduled-task executor wake-failure contract in the Craft k8s lane."""
 
 from __future__ import annotations
 
@@ -45,8 +36,6 @@ def scheduled_task_user(
     db_session: Session,
     tenant_context: None,  # noqa: ARG001
 ) -> Generator[User, None, None]:
-    """A committed user owning the scheduled task; removed on teardown
-    (cascades its sandboxes, tasks, and runs)."""
     helper = PasswordHelper()
     user = User(
         id=uuid4(),
@@ -102,18 +91,8 @@ def test_run_fails_when_wake_fails(
     scheduled_task_user: User,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """``ensure_sandbox_running`` raising → run FAILED / ``sandbox_wake_failed``.
-
-    Trigger a deterministic wake failure by seeding the sandbox as
-    ``PROVISIONING`` and dropping the executor's wait window to 0s so
-    ``_wait_for_provisioning_to_complete`` raises on the first deadline check.
-    That's the executor's Phase-1 try/except path, which must translate any
-    exception escaping ``ensure_sandbox_running`` into ``FAILED`` with
-    ``error_class=sandbox_wake_failed``.
-
-    "How we got there" (which state triggered the wake, which inner call raised)
-    is intentionally out of scope — this pins only the executor's contract.
-    """
+    # Seed PROVISIONING + 0s wait window so the wake deterministically raises,
+    # which must mark the run FAILED / sandbox_wake_failed.
     monkeypatch.setattr(
         "onyx.server.features.build.scheduled_tasks.executor.PROVISIONING_WAIT_SECONDS",
         0,

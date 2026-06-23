@@ -79,10 +79,7 @@ def _sandbox_push_private_key() -> str:
 def _sandbox_push_key(
     request: pytest.FixtureRequest,
 ) -> Generator[None, None, None]:
-    # Module-scoped so it's set before ``_pool_pod`` (also module-scoped)
-    # provisions its pod. ``sidecar_client`` imports the config value as a
-    # module constant, so patch both the process env and the already-imported
-    # modules.
+    # sidecar_client imports the config as a module constant; patch both env and modules.
     if not _is_k8s_craft_request(request):
         yield
         return
@@ -103,36 +100,9 @@ def _sandbox_push_key(
         mp.undo()
 
 
-# ---------------------------------------------------------------------------
-# Pod-aware workspace proxy
-#
-# Migrated tests inspect files inside provisioned sandboxes via a ``Path``-like
-# interface. With the local backend gone, those paths live inside a pod — but
-# the call sites still want to write ``workspace.exists()``,
-# ``(workspace / "managed" / "skills" / slug / "SKILL.md").read_bytes()``,
-# etc. ``WorkspaceProxy`` mirrors the subset of ``pathlib.Path`` semantics the
-# craft tests actually use; everything else raises so misuse fails loudly.
-#
-# All file operations go through ``pod_exec`` against the ``sandbox`` container,
-# matching how production sandbox file ops work (read/list use exec; the
-# managed/ tree is RO from the sandbox container but the tests read from it,
-# which is fine).
-# ---------------------------------------------------------------------------
-
-
 @dataclass(frozen=True)
 class WorkspaceProxy:
-    """``Path``-shaped proxy for a sandbox pod's ``/workspace`` root.
-
-    Paths are pod-scoped and rooted at ``/workspace`` (not sandbox-id-scoped):
-    ``/workspace/managed`` and ``/workspace/sessions`` are shared per-pod.
-
-    Implements the subset of ``pathlib.Path`` used by Craft tests:
-    ``/``, ``exists``, ``is_file``, ``is_symlink``, ``resolve``, ``read_bytes``,
-    ``read_text``, ``rglob('*')``, ``name``. Everything else raises.
-
-    Construct via :meth:`SandboxHandle.provision_api_user` — never directly.
-    """
+    """``pathlib.Path``-shaped proxy for a sandbox pod's ``/workspace`` root."""
 
     _k8s_client: "k8s_client_module.CoreV1Api"
     _pod_name: str
@@ -180,9 +150,7 @@ class WorkspaceProxy:
 
     def exists(self) -> bool:
         quoted = shlex.quote(self._abs_posix)
-        # `test -e` returns true for files, dirs, and symlinks to anything.
-        # We also accept dangling symlinks (`test -L`) so symlink presence
-        # tests don't fall through to "missing" when the target is unset.
+        # -L too: dangling symlinks count as present.
         out = self._exec(
             f"if [ -e {quoted} ] || [ -L {quoted} ]; then echo Y; else echo N; fi"
         )
@@ -201,20 +169,10 @@ class WorkspaceProxy:
         return "Y" in out
 
     def resolve(self) -> "WorkspaceProxy":
-        """Best-effort symlink resolution via ``readlink -f``.
-
-        Returned proxy points at the resolved absolute path. Tests use this
-        only for symlink-target equality checks, so we return a proxy with
-        the resolved path inlined as the ``_rel_parts`` tail.
-        """
         out = self._exec(
             f"readlink -f {shlex.quote(self._abs_posix)} || echo {shlex.quote(self._abs_posix)}"
         )
         resolved = out.strip()
-        # Strip the /workspace/ prefix if present; otherwise treat as absolute.
-        # Split into individual segments either way so ``__truediv__`` and
-        # ``_abs_posix`` produce correct results when callers continue to
-        # navigate from the resolved proxy.
         if resolved.startswith("/workspace/"):
             rel = resolved[len("/workspace/") :]
         else:
@@ -252,7 +210,6 @@ class WorkspaceProxy:
             line = line.strip()
             if not line:
                 continue
-            # Each line is an absolute pod path; convert to ``_rel_parts``.
             if line.startswith("/workspace/"):
                 rel = line[len("/workspace/") :]
             elif line == "/workspace":
@@ -286,13 +243,7 @@ class WorkspaceProxy:
 
 @dataclass(frozen=True)
 class SandboxHandle:
-    """Handle returned by the ``running_sandbox`` factory.
-
-    Exposes the provisioned manager + IDs and resolves common workspace paths
-    so call-sites stay short. Also supports ``provision_api_user(user)`` to add
-    additional API-created users' sandboxes, mirroring the way API-driven push
-    tests provision user cohorts.
-    """
+    """Handle returned by the ``running_sandbox`` factory."""
 
     manager: KubernetesSandboxManager
     sandbox_id: UUID
@@ -318,7 +269,6 @@ class SandboxHandle:
         self,
         api_user: "DATestUser",
     ) -> WorkspaceProxy:
-        """Provision ``api_user`` through the deployed API."""
         sandbox_id, _session_id = _create_api_session_for_user(api_user)
         if sandbox_id == self.sandbox_id:
             if self._api_user is not None and api_user.id != self._api_user.id:
@@ -338,12 +288,10 @@ class SandboxHandle:
         self,
         users: Sequence["DATestUser"],
     ) -> list[WorkspaceProxy]:
-        """Provision API-created users through the deployed API in input order."""
         return [self.provision_api_user(user) for user in users]
 
 
 def _create_api_user_and_session() -> tuple["DATestUser", UUID, UUID]:
-    """Create a real API user/session and return (user, sandbox_id, session_id)."""
     from tests.integration.common_utils.managers.build_session import (
         BuildSessionManager,
     )
@@ -358,7 +306,6 @@ def _create_api_user_and_session() -> tuple["DATestUser", UUID, UUID]:
 
 
 def _create_api_session_for_user(api_user: "DATestUser") -> tuple[UUID, UUID]:
-    """Create a real API session for ``api_user`` and return (sandbox_id, session_id)."""
     from tests.integration.common_utils.managers.build_session import (
         BuildSessionManager,
     )
@@ -408,14 +355,10 @@ def _provisioned_sandbox(
     manager: KubernetesSandboxManager,
     k8s_client: "k8s_client_module.CoreV1Api",
 ) -> Generator[tuple["DATestUser", UUID, UUID, str], None, None]:
-    """The one way to get a real API-provisioned sandbox in a test.
+    """API-provisioned sandbox with committed DB rows; tears down pod + rows on exit.
 
-    The proxy resolves pod identity via the DB (pod IP -> Sandbox.user_id), so
-    a pod without a committed Sandbox row fails closed — gated egress 403s and
-    snapshot uploads are silently dropped. Creating the session through the
-    deployed API guarantees the app creates both the DB rows and the pod.
-    Yields ``(api_user, sandbox_id, session_id, pod_name)``; tears down the pod
-    and rows on exit.
+    The proxy resolves identity via the DB (pod IP -> Sandbox.user_id), so a pod
+    without a committed Sandbox row fails closed.
     """
     api_user, sandbox_id, session_id = _create_api_user_and_session()
     user_id = UUID(api_user.id)
@@ -436,22 +379,6 @@ def _provisioned_sandbox(
         cleanup_api_user_sandbox_rows(user_id)
 
 
-# ---------------------------------------------------------------------------
-# Pool pod amortization
-#
-# Pod provisioning costs ~20s. With ~15 tests calling running_sandbox(), naive
-# per-test provisioning would burn ~5 min of CI time on idle pod startup. The
-# pool_pod fixture provisions exactly one pod per test module and lets each
-# test reuse it via a fresh-session-id pattern + pre-test cleanup of the
-# mutable workspace trees (managed/skills, managed/user_library, sessions/).
-#
-# Tests that need multiple distinct pods (cohort tests via
-# ``SandboxHandle.provision_api_user``) still pay per-pod cost — those scenarios
-# inherently require multiple pod identities, so amortization is impossible
-# there. The savings come from amortizing the *primary* handle's pod.
-# ---------------------------------------------------------------------------
-
-
 @dataclass(frozen=True)
 class _PoolPod:
     api_user: "DATestUser"
@@ -465,16 +392,8 @@ def _cleanup_pool_workspace(
     k8s_client: "k8s_client_module.CoreV1Api",
     pod_name: str,
 ) -> None:
-    """Wipe mutable trees on the pool pod before the next test runs.
-
-    ``managed/`` is read-only in the sandbox app container but writable from
-    the native init sidecar, so we exec via the sidecar for the skills +
-    user_library subtrees. ``sessions/`` is on a shared emptyDir, writable from
-    either container.
-    """
-    # managed/{skills,user_library} live under the RO mount — clean via sidecar.
-    # ``find -mindepth 1 -delete`` removes only the directory's contents
-    # (including dotfiles) without the ``.*`` glob expanding to ``.``/``..``.
+    """Wipe mutable trees on the pool pod before the next test runs."""
+    # managed/ is RO in the sandbox container; clean via sidecar.
     pod_exec(
         k8s_client,
         pod_name,
@@ -483,7 +402,6 @@ def _cleanup_pool_workspace(
         "-mindepth 1 -delete 2>/dev/null; true",
         container="sidecar",
     )
-    # sessions/ is the per-session emptyDir tree.
     pod_exec(
         k8s_client,
         pod_name,
@@ -497,16 +415,7 @@ def _cleanup_pool_workspace(
 def _pool_pod(
     k8s_client: "k8s_client_module.CoreV1Api",
 ) -> Generator[_PoolPod, None, None]:
-    """Module-scoped sandbox pod shared by all ``running_sandbox()`` calls.
-
-    Yields a :class:`_PoolPod` whose ``sandbox_id`` is reused across every
-    function-scoped ``running_sandbox()`` call in the module. The function
-    fixture wipes mutable trees on entry, so each test sees a clean
-    workspace.
-
-    The pool sandbox's pod identity is fixed. For another user-owned pod, create
-    a ``DATestUser`` through the API and call ``SandboxHandle.provision_api_user``.
-    """
+    """Module-scoped sandbox pod shared by all ``running_sandbox()`` calls."""
     from onyx.server.features.build.configs import SANDBOX_BACKEND
     from onyx.server.features.build.configs import SandboxBackend
 
@@ -544,21 +453,8 @@ def running_sandbox(
 ) -> Callable[..., SandboxHandle]:
     """Factory: hand out a ``SandboxHandle`` bound to the module pool pod.
 
-    Each call returns a handle backed by the shared :func:`_pool_pod`. The
-    function fixture wipes ``/workspace/managed/skills``,
-    ``/workspace/managed/user_library``, and ``/workspace/sessions`` on the
-    pool pod before yielding, so every test sees a clean slate without
-    paying the ~20s pod-provisioning cost. See module docstring above
-    ``_PoolPod`` for the amortization rationale.
-
-    Migration history: this fixture previously bound to
-    ``LocalSandboxManager`` against ``tmp_path``. It now wraps a real
-    ``KubernetesSandboxManager`` pool pod against the kind cluster. The fixture
-    self-gates on ``SANDBOX_BACKEND == KUBERNETES`` and ``pytest.skip``s
-    otherwise. Tests consuming it live in the K8s integration directory and run
-    in the dedicated ``pr-craft-k8s-tests.yml`` lane.
-
-    Extra user-owned pods are provisioned explicitly through
+    Wipes mutable trees on the pool pod before yielding so every test sees a
+    clean slate. Extra user-owned pods come from
     ``SandboxHandle.provision_api_user``.
     """
     from onyx.server.features.build.configs import SANDBOX_BACKEND
@@ -571,12 +467,9 @@ def running_sandbox(
         )
     pool: _PoolPod = request.getfixturevalue("_pool_pod")
 
-    # Pre-test cleanup of mutable trees on the pool pod.
     _cleanup_pool_workspace(pool.k8s_client, pool.pod_name)
 
-    # Track per-test pods provisioned via SandboxHandle.provision_api_user so
-    # teardown can terminate them. The pool pod itself is NOT terminated
-    # here — that's the module fixture's job.
+    # Per-test pods from provision_api_user; teardown terminates these (not the pool pod).
     extra_sandbox_user_ids: dict[UUID, UUID] = {}
 
     def _register_extra(sandbox_id: UUID, api_user: "DATestUser") -> None:
@@ -608,9 +501,6 @@ def running_sandbox(
                 except Exception:
                     pass
                 cleanup_api_user_sandbox_rows(user_id)
-            # Pool pod is NOT terminated; the module fixture owns its
-            # lifecycle. We deliberately leave mutable trees in place — the
-            # next test's pre-yield cleanup wipes them.
 
         request.addfinalizer(_cleanup)
 
@@ -626,26 +516,8 @@ def running_sandbox(
     return _make
 
 
-# ---------------------------------------------------------------------------
-# Kubernetes helpers (Part V.1)
-#
-# These are imported by the K8s integration test modules (test_kubernetes_sandbox.py,
-# test_snapshot_restore.py, test_kubernetes_sandbox_file_ops.py). They never
-# run against the deleted local backend; consumers gate execution behind a
-# module-level ``pytestmark`` that skips when SANDBOX_BACKEND != KUBERNETES.
-# The helpers are defined at module scope here so they can be imported as
-# top-level callables.
-# ---------------------------------------------------------------------------
-
-
 @pytest.fixture(scope="session")
 def k8s_client() -> "k8s_client_module.CoreV1Api":
-    """Session-scope CoreV1Api client.
-
-    Only meaningful inside tests gated by
-    ``pytest.mark.skipif(SANDBOX_BACKEND != KUBERNETES, ...)``. The fixture
-    itself does not enforce that gate — module-level ``pytestmark`` does.
-    """
     from kubernetes import client as k8s_client_module
 
     from onyx.server.features.build.sandbox.kubernetes.k8s_client import (
@@ -663,13 +535,10 @@ def pod_exec(
     command: str,
     container: str = "sandbox",
 ) -> str:
-    """Run a one-shot command in a pod container; return combined output.
+    """Run a one-shot ``/bin/sh -c`` command in a pod container; return combined output.
 
-    Defaults to the ``sandbox`` container. Pass ``container="sidecar"`` for
-    operations that need to write to ``/workspace/managed/`` (read-only in
-    the sandbox container) or inspect the sidecar's environment.
-
-    ``command`` is a shell-string run via ``/bin/sh -c``.
+    Pass ``container="sidecar"`` to write to ``/workspace/managed/`` (RO in the
+    sandbox container).
     """
     from kubernetes.stream import stream as k8s_stream
 
@@ -703,18 +572,13 @@ def pod_exec_async(
     container: str = "sandbox",
     proxy_session_id: str | None = None,
 ) -> None:
-    """Kick off a background sandbox-side ``curl``, writing ``{status}\\n{body}``
-    to a tempfile only after curl exits. Returns immediately; poll via
-    ``wait_for_pod_exec_output`` (a valid leading integer means done).
+    """Kick off a background sandbox-side ``curl``; poll via ``wait_for_pod_exec_output``.
 
-    ``proxy_session_id`` mimics the ``session-proxy-tag`` opencode plugin,
-    tagging the request with the session id as ``Proxy-Authorization`` userinfo
-    so the proxy can resolve the session. Omit it to exercise the untagged,
-    fail-closed gate path.
-
-    ``body_file`` (mutually exclusive with ``body``) sends the body from an
-    in-pod path via ``--data-binary @path``; use this for payloads big enough to
-    trip the apiserver's exec URL size limit (e.g. > 1 MiB).
+    Writes ``{status}\\n{body}`` to a tempfile only after curl exits.
+    ``proxy_session_id`` tags the request as ``Proxy-Authorization`` userinfo;
+    omit it for the untagged fail-closed path. ``body_file`` (exclusive with
+    ``body``) sends the body from an in-pod path, for payloads that would trip
+    the apiserver's exec URL size limit.
     """
     if body is not None and body_file is not None:
         raise ValueError("pass either body or body_file, not both")
@@ -724,13 +588,11 @@ def pod_exec_async(
     if body is not None:
         body_arg = f" --data {json.dumps(body)}"
     elif body_file is not None:
-        # Suppress curl's auto Expect:100-continue: it makes the proxy respond
-        # before the (large) body is read, so raw_content is None and the 403
-        # carries no JSON body. Sending the body upfront hits the len-check path.
+        # Suppress Expect:100-continue so the body is read before the proxy responds;
+        # otherwise the 403 carries no JSON body and the len-check path is skipped.
         body_arg = f" --data-binary @{body_file} -H {json.dumps('Expect:')}"
     else:
         body_arg = ""
-    # Override the ambient proxy with the session id as basic-auth userinfo.
     proxy_arg = (
         f" -x {json.dumps(f'http://{proxy_session_id}@sandbox-proxy:{SANDBOX_PROXY_PORT}')}"
         if proxy_session_id is not None
@@ -784,8 +646,7 @@ def wait_for_pod_exec_output(
     container: str = "sandbox",
 ) -> tuple[int, str]:
     """Poll the ``pod_exec_async`` tempfile until it appears, returning
-    ``(status_code, body)`` parsed from its ``{status}\\n{body}`` layout.
-    Raises on timeout."""
+    ``(status_code, body)``. Raises on timeout."""
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         raw = pod_exec(
@@ -811,11 +672,7 @@ def wait_for_proxy_redeploy(
     client: "k8s_client_module.CoreV1Api",
     timeout_s: float = 120,
 ) -> None:
-    """Wait until the sandbox-proxy Deployment reports a ready replica.
-
-    Used after a proxy-pod respawn so the next test doesn't hit a half-baked
-    Deployment. Polls both Deployment status and pod-level readiness.
-    """
+    """Wait until the sandbox-proxy Deployment reports a ready replica."""
     from kubernetes import client as k8s_client_module
 
     from onyx.server.features.build.configs import SANDBOX_PROXY_NAMESPACE
@@ -851,27 +708,9 @@ def wait_for_proxy_redeploy(
     )
 
 
-# ---------------------------------------------------------------------------
-# K8s shared fixtures (canonical home for k8s_manager + live_pod).
-#
-# Both fixtures previously lived (duplicated) in test_kubernetes_sandbox.py
-# and test_snapshot_restore.py. Centralising them here lets each K8s test
-# module just consume the fixture by name. Modules still set their own
-# ``pytestmark = pytest.mark.skipif(SANDBOX_BACKEND != KUBERNETES, ...)`` —
-# the fixtures themselves do not gate.
-#
-# The cluster check happens implicitly when ``k8s_client`` or the manager makes
-# its first API call.
-# ---------------------------------------------------------------------------
-
-
 @pytest.fixture(scope="function")
 def k8s_manager() -> Generator[KubernetesSandboxManager, None, None]:
-    """Initialise DB engine + tenant context and return the K8s manager.
-
-    Consumer modules must gate themselves on
-    ``SANDBOX_BACKEND == KUBERNETES`` via ``pytestmark``.
-    """
+    """Initialise DB engine + tenant context and return the K8s manager."""
     SqlEngine.init_engine(pool_size=10, max_overflow=5)
     token = CURRENT_TENANT_ID_CONTEXTVAR.set(POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE)
     try:
@@ -884,32 +723,15 @@ def k8s_manager() -> Generator[KubernetesSandboxManager, None, None]:
 def pool_session(
     _pool_pod: _PoolPod,
 ) -> tuple[UUID, UUID, str]:
-    """Fresh API-created session on the module pool pod.
+    """Fresh API-created session on the module pool pod; returns ``(sandbox_id, session_id, pod_name)``.
 
-    Same return shape as ``live_pod`` (``sandbox_id, session_id,
-    pod_name``) but reuses the module-scoped pool pod instead of
-    provisioning + tearing down a fresh one per test. Saves ~14s of pod
-    startup per test.
-
-    Per call: wipes mutable trees on the pool pod
-    (``/workspace/managed/skills``, ``/workspace/managed/user_library``,
-    ``/workspace/sessions``) via :func:`_cleanup_pool_workspace`, then
-    sets up a fresh session workspace with a new ``session_id``. The
-    returned ``sandbox_id`` is the pool pod's stable ID.
-
-    Use this for any test that needs a sandbox pod + a session and does
-    NOT terminate / restart / re-provision the pod itself. Tests that
-    assert on pod lifecycle (terminate cleanup, restart count, IRSA
-    env, RO mount) must keep using ``live_pod`` so they don't break
-    state for subsequent tests in the module.
+    Same shape as ``live_pod`` but reuses the pool pod. Use this unless the test
+    mutates pod-level state (lifecycle/terminate/restart); those must use ``live_pod``.
     """
     _cleanup_pool_workspace(_pool_pod.k8s_client, _pool_pod.pod_name)
     sandbox_id, session_id = _create_api_session_for_user(_pool_pod.api_user)
     if sandbox_id != _pool_pod.sandbox_id:
-        # The pool invariant broke (e.g. the pool pod was terminated externally
-        # and the API provisioned a fresh one). Terminate the stray pod so it
-        # doesn't leak, then fail loudly. Its DB rows are swept by the _pool_pod
-        # teardown since it shares the pool's api_user.
+        # Pool invariant broke (pool pod terminated externally). Reap the stray and fail loudly.
         with suppress(Exception):
             _pool_pod.manager.terminate(sandbox_id)
         pytest.fail(
@@ -928,7 +750,7 @@ def live_pod(
     """Provision a fresh sandbox + session pod, torn down on exit.
 
     Yields ``(sandbox_id, session_id, pod_name)``. Prefer ``pool_session``
-    unless the test mutates pod-level state (lifecycle assertions, terminate).
+    unless the test mutates pod-level state.
     """
     with _provisioned_sandbox(k8s_manager, k8s_client) as (
         _api_user,
@@ -946,10 +768,7 @@ def provisioned_sandbox(
 ) -> Generator[tuple[UUID, str], None, None]:
     """A provisioned sandbox (committed rows + pod), without a session.
 
-    For tests that need a real egressing pod as a precondition but not a
-    session workspace (e.g. the egress proxy test). Backed by the same
-    ``_provisioned_sandbox`` primitive, so the sandbox is identity-resolvable
-    by the proxy. Yields ``(sandbox_id, pod_name)``.
+    Yields ``(sandbox_id, pod_name)``.
     """
     with _provisioned_sandbox(k8s_manager, k8s_client) as (
         _api_user,

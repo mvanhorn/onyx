@@ -1,11 +1,4 @@
-"""Interactive Craft turn API tests (real-sandbox half).
-
-Exercises the background-turn flow end-to-end against a real Onyx deployment
-with a real sandbox: ``POST /send-message`` starts work, persists the user
-message, and is idempotent on ``client_request_id``. Also pins the pure
-HTTP-contract boundaries: concurrent-turn rejection (409), cross-user 404, and
-attach-without-active-turn (409).
-"""
+"""Interactive Craft turn API tests against a real sandbox."""
 
 from __future__ import annotations
 
@@ -57,17 +50,9 @@ def test_send_message_starts_background_turn_and_is_idempotent(
 def test_send_message_rejects_concurrent_active_turn(
     admin_user: DATestUser,
 ) -> None:
-    """A second send-message while a turn is active returns 409.
-
-    ``send_message`` records the active-turn marker in Redis synchronously,
-    inside the request handler, before returning turn metadata -- the
-    background runner only clears it once the turn finishes. So immediately
-    after the first ``start_turn`` returns, the marker is present and a second
-    send-message (with a *different* ``client_request_id``, so it isn't deduped
-    as the same request) sees the active turn and is rejected with 409. The
-    runner does real sandbox I/O before it could clear the marker, so the
-    second request reliably lands while the first turn is still active.
-    """
+    # The active-turn marker is set synchronously before start_turn returns, so
+    # a second send-message (distinct client_request_id, not deduped) reliably
+    # sees the in-flight turn.
     body = BuildSessionManager.create(admin_user)
     session_id = uuid.UUID(body["id"])
 

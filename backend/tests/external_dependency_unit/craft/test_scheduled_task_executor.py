@@ -1,15 +1,4 @@
-"""Scheduled tasks (executor half, ext-dep).
-
-Pure-DB coverage of the scheduled-task dispatcher + sweeper against Postgres:
-
-* Dispatcher concurrency (``SELECT ... FOR UPDATE SKIP LOCKED``).
-* Stuck-run cleanup sweeper (QUEUED and RUNNING over threshold → FAILED).
-
-The executor's wake-failure contract (``run_scheduled_task_logic`` →
-``SessionManager.ensure_sandbox_running`` raises → run FAILED /
-``sandbox_wake_failed``) requires a real ``KubernetesSandboxManager`` and lives
-in the dedicated K8s CI lane, not here.
-"""
+"""Scheduled-task dispatcher + stuck-run sweeper (ext-dep, pure-DB)."""
 
 from __future__ import annotations
 
@@ -39,23 +28,11 @@ from shared_configs.configs import POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE
 from shared_configs.contextvars import CURRENT_TENANT_ID_CONTEXTVAR
 from tests.external_dependency_unit.craft.db_helpers import make_user
 
-# ---------------------------------------------------------------------------
-# Fixtures
-# ---------------------------------------------------------------------------
-
 
 @pytest.fixture(autouse=True)
 def _tenant_context(tenant_context: None) -> None:  # noqa: ARG001
-    """All executor calls open their own DB session via
-    ``get_session_with_current_tenant``, which needs the tenant contextvar
-    set. Re-export the conftest fixture as autouse for clarity.
-    """
+    """Autouse re-export: executor calls open their own session needing the tenant contextvar set."""
     return None
-
-
-# ---------------------------------------------------------------------------
-# Tests
-# ---------------------------------------------------------------------------
 
 
 def test_dispatch_uses_skip_locked_to_avoid_dupes(
@@ -63,15 +40,8 @@ def test_dispatch_uses_skip_locked_to_avoid_dupes(
     test_user: User,  # noqa: ARG001
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Two concurrent dispatchers each claim a disjoint subset of due tasks.
-
-    Concurrency contract: ``claim_due_scheduled_tasks`` uses
-    ``SELECT ... FOR UPDATE SKIP LOCKED``, so simultaneous beat ticks
-    must split the 3 due rows between them — every claimed task
-    produces exactly one run row (QUEUED), and there is never a
-    duplicate ``(task_id, status=QUEUED)`` insertion.
-    """
-    _ = monkeypatch  # autouse'd elsewhere; kept for symmetry with sibling tests
+    """Two concurrent dispatchers (FOR UPDATE SKIP LOCKED) split the due tasks with no double-fire."""
+    _ = monkeypatch
     user = make_user(db_session)
     now = datetime.datetime.now(datetime.timezone.utc)
     task_ids: list[UUID] = []
@@ -90,15 +60,9 @@ def test_dispatch_uses_skip_locked_to_avoid_dupes(
         task_ids.append(task.id)
     db_session.commit()
 
-    # Each thread runs the dispatch task body inside its own tenant context
-    # + DB session. The post-commit ``send_task`` enqueue is mocked so we
-    # don't need a real broker.
     results: dict[int, int] = {}
     barrier = threading.Barrier(2)
 
-    # ``self.app`` is a property on the Celery-generated Task subclass;
-    # we patch the property to return a fake whose ``send_task`` is a
-    # no-op so the dispatcher never touches a broker.
     task_instance = dispatch_due_scheduled_tasks.run.__self__  # type: ignore[attr-defined]
 
     class _FakeApp:
@@ -135,7 +99,6 @@ def test_dispatch_uses_skip_locked_to_avoid_dupes(
         t2.join(timeout=10)
         assert not t1.is_alive() and not t2.is_alive()
 
-    # Each due task produced exactly one run row.
     db_session.expire_all()
     runs = (
         db_session.query(ScheduledTaskRun)
@@ -145,20 +108,17 @@ def test_dispatch_uses_skip_locked_to_avoid_dupes(
     assert len(runs) == 3
     seen_task_ids = {r.task_id for r in runs}
     assert seen_task_ids == set(task_ids)
-    # No task got dispatched twice.
     by_task: dict[UUID, list[ScheduledTaskRun]] = {}
     for r in runs:
         by_task.setdefault(r.task_id, []).append(r)
     assert all(len(v) == 1 for v in by_task.values())
 
-    # Both dispatcher threads must have completed and returned a count.
     assert len(results) == 2, (
         f"Expected results from both dispatcher threads; got {results}"
     )
     assert all(isinstance(v, int) and v >= 0 for v in results.values()), (
         f"Dispatcher thread returned invalid result: {results}"
     )
-    # The two dispatchers together claimed exactly 3 — no double-fire.
     assert sum(results.values()) == 3
 
 
@@ -167,7 +127,6 @@ def test_cleanup_stuck_runs_marks_queued_over_threshold_failed(
     test_user: User,  # noqa: ARG001
     tenant_context: None,  # noqa: ARG001
 ) -> None:
-    """A QUEUED run older than 15 min → ``cleanup_stuck_scheduled_runs`` marks it FAILED."""
     user = make_user(db_session)
     task = ScheduledTask(
         user_id=user.id,
@@ -210,11 +169,7 @@ def test_cleanup_stuck_runs_marks_running_over_threshold_failed(
     test_user: User,  # noqa: ARG001
     tenant_context: None,  # noqa: ARG001
 ) -> None:
-    """A RUNNING run older than the running threshold → ``cleanup_stuck_scheduled_runs`` marks it FAILED.
-
-    Production threshold is ``DEFAULT_EXECUTOR_BUDGET_SECONDS + 15 min`` (i.e.
-    45 min). Backdating ``started_at`` by 50 min puts the run past that.
-    """
+    # RUNNING threshold is DEFAULT_EXECUTOR_BUDGET_SECONDS + 15 min (45 min); 50 min is past it.
     user = make_user(db_session)
     task = ScheduledTask(
         user_id=user.id,

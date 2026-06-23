@@ -1,14 +1,4 @@
-"""Session lifecycle tests (real-sandbox half).
-
-These tests exercise the FE-visible session HTTP API at ``/build/sessions``
-against a real Onyx deployment (Postgres + Redis + a real sandbox backend),
-using the :class:`BuildSessionManager` HTTP wrapper. They run in the compose
-lane against a real provisioned sandbox: both the assertions that need a real
-sandbox (the create-response shape, the live webapp proxy, the per-sandbox
-restore lock) and the HTTP-contract assertions (auth gating, cross-user
-ownership, sidebar filtering, delete, pre-provisioned checks, the limited-role
-gate, and the LLM-naming fallback chain).
-"""
+"""Session lifecycle tests against a real provisioned sandbox."""
 
 from __future__ import annotations
 
@@ -29,24 +19,14 @@ from tests.integration.common_utils.test_models import DATestLLMProvider
 from tests.integration.common_utils.test_models import DATestSettings
 from tests.integration.common_utils.test_models import DATestUser
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
 
 def _create_session(user: DATestUser) -> dict[str, Any]:
-    """Create a session and return the parsed response body."""
     return BuildSessionManager.create(user)
 
 
 def _send_one_message(user: DATestUser, session_id: uuid.UUID) -> None:
-    """Send a message and wait only until the USER row is persisted.
-
-    The background-turn endpoint commits the USER message row before returning
-    turn metadata. Tests using this helper must not depend on assistant-message
-    rows being persisted (the compose LLM provider holds a fake key, so the
-    background turn never produces an assistant reply).
-    """
+    # Commits the USER row before returning; the compose LLM key is fake, so
+    # callers must not depend on an assistant reply.
     BuildSessionManager.start_turn(
         user,
         session_id,
@@ -55,20 +35,10 @@ def _send_one_message(user: DATestUser, session_id: uuid.UUID) -> None:
     )
 
 
-# ---------------------------------------------------------------------------
-# Tests
-# ---------------------------------------------------------------------------
-
-
 def test_create_session_returns_200_with_session_and_sandbox_shape(
     admin_user: DATestUser,
     llm_provider: DATestLLMProvider,  # noqa: ARG001 — ensures a default LLM exists
 ) -> None:
-    """POST creates a session owned by the caller with a loaded sandbox."""
-    # FastAPI validates the full ``DetailedSessionResponse`` shape on the way
-    # out, so we only pin the FE-load-bearing values the framework can't
-    # guarantee: ownership, a non-null sandbox, and that the workspace was
-    # actually loaded into it.
     response = client.post(
         f"{API_SERVER_URL}/build/sessions",
         json={"headless": False},
@@ -86,20 +56,6 @@ def test_set_sharing_scope_changes_webapp_visibility(
     shared_session: tuple[DATestUser, UUID],
     basic_user: DATestUser,
 ) -> None:
-    """PATCH to public_org opens the webapp to other org members.
-
-    With the default ``private`` scope, only the session owner can hit the
-    webapp; another org user gets the auth-gate response (302/401/403/404).
-    Flipping the scope to ``public_org`` via the PATCH endpoint must
-    propagate to ``_check_webapp_access`` so the same other-user call now
-    reaches the proxy. We don't pin a 200 from that call — the local
-    sandbox has no Next.js dev server running and the proxy returns the
-    offline page (status 5xx HTML), which still proves the auth gate is
-    no longer applied.
-
-    Shares the module session: it starts ``private`` (only this test flips
-    scope) and the sibling ``get_session`` test is scope-independent.
-    """
     owner, session_uuid = shared_session
     session_id = str(session_uuid)
     webapp_url = f"{API_SERVER_URL}/build/sessions/{session_id}/webapp"
@@ -115,8 +71,8 @@ def test_set_sharing_scope_changes_webapp_visibility(
 
     BuildSessionManager.set_sharing(owner, session_uuid, SharingScope.PUBLIC_ORG)
 
-    # public_org: same other org user reaches the proxy; with no upstream
-    # Next.js dev server, the proxy returns the branded offline HTML (5xx).
+    # public_org: the non-owner now reaches the proxy; with no upstream dev
+    # server the proxy returns the branded offline HTML (5xx).
     public_response = client.get(
         webapp_url,
         headers=basic_user.headers,
@@ -131,13 +87,8 @@ def test_restore_session_returns_409_when_lock_held(
     admin_user: DATestUser,
     llm_provider: DATestLLMProvider,  # noqa: ARG001
 ) -> None:
-    """Two concurrent restores on the same sandbox: the second receives 409.
-
-    The restore endpoint takes a non-blocking Redis lock keyed on
-    ``sandbox_restore:{sandbox.id}``. We fire two restore POSTs in parallel
-    threads and require at least one to come back 409. We can't reliably
-    pin *which* request loses the race, so we assert the count instead.
-    """
+    # Two concurrent restores race on a non-blocking Redis lock; we can't pin
+    # which loses, so assert at least one 409.
     body = _create_session(admin_user)
     session_id = body["id"]
 
@@ -168,33 +119,19 @@ def test_restore_session_returns_409_when_lock_held(
     )
 
 
-# ---------------------------------------------------------------------------
-# HTTP-contract assertions (auth / ownership / filtering / lifecycle / naming)
-# ---------------------------------------------------------------------------
-
-
 def test_create_session_requires_auth() -> None:
-    """POST /build/sessions without an auth cookie/header is rejected."""
     response = client.post(
         f"{API_SERVER_URL}/build/sessions",
         json={},
         headers={"Content-Type": "application/json"},
     )
-    # The build router gates access through ``require_onyx_craft_enabled`` ->
-    # ``require_permission(BASIC_ACCESS)`` -> ``current_user``. Onyx's
-    # ``BasicAuthenticationError`` returns 403 for unauthenticated callers
-    # (not 401). Either is acceptable so long as it's a 4xx auth failure.
+    # Unauthenticated callers surface as 403 (BasicAuthenticationError), not 401.
     assert response.status_code in (401, 403)
 
 
 def test_get_session_404_for_other_users_session(
     shared_session: tuple[DATestUser, UUID],
 ) -> None:
-    """Fetching another user's session by id returns 404 (ownership-gated).
-
-    Ownership-gated and scope-independent (``get_session`` filters by user id),
-    so the shared session is fine here even if a sibling flips its sharing scope.
-    """
     _owner, session_id = shared_session
 
     other_user = UserManager.create(name=f"other-{uuid.uuid4().hex[:8]}")
@@ -210,12 +147,6 @@ def test_list_sessions_only_returns_callers_interactive_sessions(
     admin_user: DATestUser,
     llm_provider: DATestLLMProvider,  # noqa: ARG001
 ) -> None:
-    """The sidebar listing is per-user and excludes other users' sessions.
-
-    ``get_user_build_sessions`` also filters to ``origin=INTERACTIVE`` and
-    sessions with at least one message -- both are exercised here implicitly:
-    the foreign session is INTERACTIVE-with-message yet still excluded.
-    """
     mine = _create_session(admin_user)
     _send_one_message(admin_user, uuid.UUID(mine["id"]))
 
@@ -233,7 +164,6 @@ def test_delete_session_returns_204_and_actually_deletes(
     admin_user: DATestUser,
     llm_provider: DATestLLMProvider,  # noqa: ARG001
 ) -> None:
-    """DELETE returns 204 and a follow-up GET on the same id returns 404."""
     body = _create_session(admin_user)
     session_id = body["id"]
 
@@ -256,7 +186,6 @@ def test_pre_provisioned_check_returns_valid_for_empty_session(
     admin_user: DATestUser,
     llm_provider: DATestLLMProvider,  # noqa: ARG001
 ) -> None:
-    """An empty (just-created) session reports ``valid=true`` with its id."""
     body = _create_session(admin_user)
     session_id = body["id"]
 
@@ -275,7 +204,6 @@ def test_pre_provisioned_check_returns_invalid_after_first_message(
     admin_user: DATestUser,
     llm_provider: DATestLLMProvider,  # noqa: ARG001
 ) -> None:
-    """Once a USER message exists, the same session is no longer "valid"."""
     body = _create_session(admin_user)
     session_id = body["id"]
 
@@ -296,16 +224,7 @@ def test_rename_session_with_null_name_no_message_uses_id_fallback(
     admin_user: DATestUser,
     llm_provider: DATestLLMProvider,  # noqa: ARG001
 ) -> None:
-    """PUT /name with ``{name: null}`` on a message-less session uses branch 1.
-
-    ``generate_session_name`` walks three branches:
-      1. No first user message -> ``Build Session {id[:8]}`` (no LLM call).
-      2. LLM call succeeds -> the generated name (truncated to 50 chars).
-      3. LLM call raises -> first 40 chars of the user message.
-
-    With no messages the LLM is never invoked, so the result is the
-    deterministic branch-1 fallback regardless of the (fake) provider key.
-    """
+    # No first user message -> deterministic id fallback, no LLM call.
     body = _create_session(admin_user)
     session_id = body["id"]
 
@@ -324,19 +243,11 @@ def test_rename_session_with_null_name_falls_back_when_llm_call_fails(
     admin_user: DATestUser,
     llm_provider: DATestLLMProvider,  # noqa: ARG001
 ) -> None:
-    """PUT /name with ``{name: null}`` after a message hits the LLM-fail branch.
-
-    The compose lane seeds a default LLM provider with a *fake* API key, so the
-    live ``llm.invoke`` inside ``generate_session_name`` raises -- exercising
-    branch 3: the name falls back to the first user message truncated to 40
-    chars. That fallback (LLM attempted, failed, message-prefix used) is the
-    behavior under test; branch 2's live-success path can't run with a fake key.
-    """
+    # Fake compose LLM key -> generate_session_name's llm.invoke raises -> name
+    # falls back to the first user message (truncated to 40 chars).
     body = _create_session(admin_user)
     session_id = body["id"]
 
-    # A short user message so the branch-3 fallback is the message verbatim
-    # (under the 40-char truncation threshold, so no trailing ellipsis).
     prompt = "hello"
     BuildSessionManager.start_turn(
         admin_user,
@@ -353,8 +264,6 @@ def test_rename_session_with_null_name_falls_back_when_llm_call_fails(
     )
     assert response.status_code == 200
     payload = response.json()
-    # Branch 3: the LLM call failed, so the name is the message prefix. It must
-    # NOT be the branch-1 id fallback (which would mean no message was seen).
     assert payload["name"] != f"Build Session {session_id[:8]}"
     assert payload["name"] == prompt
 
@@ -362,19 +271,8 @@ def test_rename_session_with_null_name_falls_back_when_llm_call_fails(
 def test_limited_role_check_uses_account_type_not_permission_flags(
     admin_user: DATestUser,  # noqa: ARG001 — needed so admin exists for SettingsManager
 ) -> None:
-    """Account-type-restricted users are blocked from Craft regardless of any
-    permission grant they might have. Regression for SHA ``ac89b42b38``: that
-    commit moved the limited check off the role bit and onto ``account_type``,
-    via ``current_user`` -> ``is_limited_user``.
-
-    We use the anonymous user (``account_type=AccountType.ANONYMOUS``), which
-    ``is_limited_user`` always rejects. Even with ``anonymous_user_enabled``
-    flipped to True (so the anonymous user is otherwise allowed to hit public
-    endpoints), the Craft router must still 401/403 them out.
-    """
-    # Enable anonymous browsing so the request reaches require_permission; if we
-    # left it off, the request would fail authentication before the
-    # is_limited_user check ever ran -- a different regression branch.
+    # An anonymous (limited account_type) user must be 401/403'd from Craft even
+    # with anonymous browsing on, so the request reaches the is_limited_user gate.
     SettingsManager.update_settings(
         DATestSettings(anonymous_user_enabled=True),
         user_performing_action=admin_user,
@@ -388,11 +286,8 @@ def test_limited_role_check_uses_account_type_not_permission_flags(
         headers=anon_user.headers,
         cookies=anon_user.cookies,
     )
-    # current_user rejects limited account types with BasicAuthenticationError
-    # (HTTP 403); some auth-failure paths surface as 401.
     assert response.status_code in (401, 403)
 
-    # Restore the default so subsequent tests see the normal config.
     SettingsManager.update_settings(
         DATestSettings(anonymous_user_enabled=False),
         user_performing_action=admin_user,
