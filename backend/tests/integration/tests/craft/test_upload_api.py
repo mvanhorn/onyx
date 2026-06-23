@@ -182,3 +182,47 @@ def test_upload_with_unicode_filename_persists_correctly(
         admin_user, session_id, relative_path
     )
     assert downloaded == original_bytes
+
+
+# ---------------------------------------------------------------------------
+# Auth / cross-user ownership boundaries
+# ---------------------------------------------------------------------------
+
+
+def test_upload_endpoint_requires_auth(
+    shared_session: tuple[DATestUser, UUID],
+) -> None:
+    """POST with no auth token returns 401 (or 403).
+
+    The session just needs to exist; we then strip auth. The ownership check is
+    never reached -- auth fails first.
+    """
+    _owner, session_id = shared_session
+
+    response = client.post(
+        _upload_url(session_id),
+        files={"file": ("hello.txt", b"hello", "application/octet-stream")},
+        headers={},
+        cookies=None,
+    )
+    # Onyx auth middleware returns either 401 or 403 for unauthenticated
+    # requests against BASIC_ACCESS endpoints.
+    assert response.status_code in (401, 403)
+
+
+def test_upload_endpoint_404_for_other_users_session(
+    shared_session: tuple[DATestUser, UUID], basic_user: DATestUser
+) -> None:
+    """Uploading to another user's session returns 404 (existence-hiding)."""
+    _owner, foreign_session_id = shared_session
+
+    headers = {
+        k: v for k, v in basic_user.headers.items() if k.lower() != "content-type"
+    }
+    response = client.post(
+        _upload_url(foreign_session_id),
+        files={"file": ("hello.txt", b"hi", "application/octet-stream")},
+        headers=headers,
+        cookies=basic_user.cookies,
+    )
+    assert response.status_code == 404

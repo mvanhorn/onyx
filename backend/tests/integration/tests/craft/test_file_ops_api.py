@@ -17,6 +17,7 @@ from uuid import UUID
 
 import pytest
 
+from onyx.server.features.build.sandbox.factory import get_sandbox_manager
 from tests.integration.common_utils.constants import API_SERVER_URL
 from tests.integration.common_utils.http_client import client
 from tests.integration.common_utils.managers.build_session import BuildSessionManager
@@ -30,6 +31,18 @@ from tests.integration.common_utils.test_models import DATestUser
 def _create_session_id(user: DATestUser) -> UUID:
     session = BuildSessionManager.create(user)
     return UUID(session["id"])
+
+
+def _create_session_with_sandbox(user: DATestUser) -> tuple[UUID, UUID]:
+    """Create a session and return ``(session_id, sandbox_id)``.
+
+    Tests that seed real files at the session workspace root need the sandbox id
+    to drive ``sandbox_manager.write_sandbox_file`` directly.
+    """
+    session = BuildSessionManager.create(user)
+    sandbox = session["sandbox"]
+    assert sandbox is not None, "session create did not return a sandbox"
+    return UUID(session["id"]), UUID(sandbox["id"])
 
 
 def _files_url(session_id: UUID) -> str:
@@ -384,3 +397,86 @@ def test_export_docx_rejects_non_md(
         cookies=owner.cookies,
     )
     assert response.status_code == 400
+
+
+# ---------------------------------------------------------------------------
+# Hidden-entry filtering + opencode.json hiding (real files in the sandbox)
+# ---------------------------------------------------------------------------
+
+
+def test_download_artifact_hides_opencode_json(
+    admin_user: DATestUser,
+) -> None:
+    """Direct download of ``opencode.json`` returns 404 even when the file exists.
+
+    ``download_artifact`` short-circuits on the ``opencode.json`` filename
+    before reading anything, so the file is invisible to the artifact endpoint.
+    We write a real ``opencode.json`` into the session workspace root via the
+    sandbox manager, then confirm the download is refused.
+    """
+    session_id, sandbox_id = _create_session_with_sandbox(admin_user)
+    get_sandbox_manager().write_sandbox_file(
+        sandbox_id,
+        f"sessions/{session_id}/opencode.json",
+        '{"model": "test"}',
+    )
+
+    response = client.get(
+        _artifact_url(session_id, "opencode.json"),
+        headers=admin_user.headers,
+        cookies=admin_user.cookies,
+    )
+    assert response.status_code == 404
+
+
+def test_list_directory_filters_hidden_entries(
+    admin_user: DATestUser,
+) -> None:
+    """``opencode.json``, ``.env`` and other HIDDEN_PATTERNS entries are never
+    surfaced by the list endpoint.
+
+    The hidden filter lives in ``SessionManager.list_directory`` (it drops
+    HIDDEN_PATTERNS names and any dotfile from the raw sandbox listing). We seed
+    a mix of hidden and visible files as *real* files at the session workspace
+    root, then assert only the visible ones survive -- proving the filter is
+    exercised against a genuine sandbox listing rather than a stubbed one.
+    """
+    session_id, sandbox_id = _create_session_with_sandbox(admin_user)
+    manager = get_sandbox_manager()
+
+    # Hidden by name (HIDDEN_PATTERNS) or by leading dot.
+    hidden_names = {".venv/keep", "node_modules/keep", "opencode.json", ".env"}
+    # Visible files that must survive the filter.
+    visible_names = {"alpha.txt", "beta.txt"}
+
+    for rel in hidden_names | visible_names:
+        manager.write_sandbox_file(
+            sandbox_id,
+            f"sessions/{session_id}/{rel}",
+            "x",
+        )
+
+    listing = BuildSessionManager.list_files(admin_user, session_id)
+    names = {entry["name"] for entry in listing.get("entries", [])}
+
+    # No hidden directory/file leaks through.
+    assert ".venv" not in names
+    assert "node_modules" not in names
+    assert "opencode.json" not in names
+    assert ".env" not in names
+    # The visible files survive (proves the filter isn't just returning empty).
+    assert visible_names <= names
+
+
+def test_cross_user_file_access_returns_404(
+    admin_user: DATestUser, basic_user: DATestUser
+) -> None:
+    """User A asking for User B's session via any file-op endpoint sees 404."""
+    foreign_session_id = _create_session_id(basic_user)
+
+    response = client.get(
+        _files_url(foreign_session_id),
+        headers=admin_user.headers,
+        cookies=admin_user.cookies,
+    )
+    assert response.status_code == 404

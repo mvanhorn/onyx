@@ -1,40 +1,55 @@
 """Scheduled tasks tests (HTTP contract).
 
 Integration tests for the user-facing scheduled-tasks HTTP API in
-``onyx.server.features.build.scheduled_tasks.api``.
-
-Runs in the standard integration matrix against the in-process ``TestClient``
-with a stubbed sandbox manager (see ``conftest.py``). None of these tests touch
-the sandbox at all — they only exercise task CRUD, cron compilation, run-row
-side effects, and pagination. Internal dispatcher and cleanup contracts are
-covered in
-``tests/external_dependency_unit/craft/test_scheduled_task_executor.py``; this
-file deliberately stays at the HTTP boundary and never invokes the executor
-directly.
+``onyx.server.features.build.scheduled_tasks.api``, run against the real
+deployed api_server in the compose lane. None of these tests touch the sandbox
+-- they exercise task CRUD, cron compilation, run-row side effects, and
+pagination. The run-row / task-row side effects are verified by reading the
+shared Postgres directly from the test process (the same DB the api_server
+writes to), so the module initialises the SQL engine and pins the default
+tenant context before issuing those reads.
 """
 
 from __future__ import annotations
 
 import time
+from collections.abc import Generator
 from typing import Any
 from uuid import UUID
 from uuid import uuid4
 
 import httpx
+import pytest
 from sqlalchemy import select
 
 from onyx.db.engine.sql_engine import get_session_with_current_tenant
+from onyx.db.engine.sql_engine import SqlEngine
 from onyx.db.enums import ScheduledTaskRunStatus
 from onyx.db.enums import ScheduledTaskStatus
 from onyx.db.enums import ScheduledTaskTriggerSource
 from onyx.db.models import ScheduledTask
 from onyx.db.models import ScheduledTaskRun
+from shared_configs.configs import POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE
+from shared_configs.contextvars import CURRENT_TENANT_ID_CONTEXTVAR
 from tests.integration.common_utils.constants import API_SERVER_URL
 from tests.integration.common_utils.http_client import client
 from tests.integration.common_utils.test_models import DATestUser
 
+
+@pytest.fixture(autouse=True)
+def _db_access() -> Generator[None, None, None]:
+    """Init the SQL engine + pin the default tenant so the row-assertion helpers
+    can read the shared Postgres directly from the test process."""
+    SqlEngine.init_engine(pool_size=10, max_overflow=5)
+    token = CURRENT_TENANT_ID_CONTEXTVAR.set(POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE)
+    try:
+        yield
+    finally:
+        CURRENT_TENANT_ID_CONTEXTVAR.reset(token)
+
+
 # ---------------------------------------------------------------------------
-# Inline HTTP wrapper — kept here per the task spec (no separate manager).
+# Inline HTTP wrapper -- kept here (no separate manager).
 # ---------------------------------------------------------------------------
 
 
@@ -167,9 +182,7 @@ def test_create_task_requires_paired_editor_fields(admin_user: DATestUser) -> No
     """A missing required payload field is rejected.
 
     ``editor_mode=daily_weekly`` requires ``time_of_day`` in the payload;
-    omitting it yields a Pydantic validation error → 422. The master
-    plan describes this as 400 because most validation errors emerge as
-    400, but Pydantic-level errors from FastAPI surface as 422.
+    omitting it yields a Pydantic validation error -> 422.
     """
     response = _create_task(
         admin_user,
@@ -183,9 +196,8 @@ def test_create_task_requires_paired_editor_fields(admin_user: DATestUser) -> No
 def test_create_with_run_immediately_enqueues(admin_user: DATestUser) -> None:
     """``run_immediately=true`` creates a ``MANUAL_RUN_NOW`` run row in DB.
 
-    We don't wait for the executor; we just verify the side effect of
-    the POST: a ScheduledTaskRun row exists with
-    ``trigger_source=MANUAL_RUN_NOW`` and ``status=QUEUED``.
+    We don't wait for the executor; we just verify the side effect of the POST:
+    a ScheduledTaskRun row exists with ``trigger_source=MANUAL_RUN_NOW``.
     """
     response = _create_task(admin_user, run_immediately=True)
     response.raise_for_status()
@@ -196,9 +208,8 @@ def test_create_with_run_immediately_enqueues(admin_user: DATestUser) -> None:
     [run] = [
         r for r in runs if r.trigger_source == ScheduledTaskTriggerSource.MANUAL_RUN_NOW
     ]
-    # ``QUEUED`` is the insert-side state; the executor may have already
-    # picked it up if running. Accept anything past QUEUED, but most
-    # commonly QUEUED on freshly created.
+    # ``QUEUED`` is the insert-side state; the executor may have already picked
+    # it up if running. Accept anything past QUEUED.
     assert run.status in {
         ScheduledTaskRunStatus.QUEUED,
         ScheduledTaskRunStatus.RUNNING,
@@ -240,10 +251,9 @@ def test_patch_task_recomputes_next_run_at_on_schedule_change(
     after = _get_task_row(task_id)
     assert after is not None
     # The cron changes, and next_run_at is freshly computed by
-    # update_scheduled_task. We don't pin a specific value (it depends
-    # on now() at PATCH time and the requested schedule), but it must
-    # be either ``None`` (paused) or a UTC datetime that differs from
-    # the pre-patch value.
+    # update_scheduled_task. We don't pin a specific value (it depends on now()
+    # at PATCH time and the requested schedule), but it must be either ``None``
+    # (paused) or a UTC datetime that differs from the pre-patch value.
     assert after.cron_expression != before.cron_expression
     if after.status == ScheduledTaskStatus.ACTIVE:
         assert after.next_run_at is not None
@@ -251,7 +261,7 @@ def test_patch_task_recomputes_next_run_at_on_schedule_change(
 
 
 def test_run_now_on_paused_task_allowed(admin_user: DATestUser) -> None:
-    """PAUSED task → ``run-now`` still works."""
+    """PAUSED task -> ``run-now`` still works."""
     response = _create_task(admin_user, status=ScheduledTaskStatus.PAUSED)
     response.raise_for_status()
     task_id = UUID(response.json()["id"])
@@ -269,7 +279,7 @@ def test_run_now_on_paused_task_allowed(admin_user: DATestUser) -> None:
 
 
 def test_delete_task_is_idempotent_soft_delete(admin_user: DATestUser) -> None:
-    """Two consecutive DELETEs both succeed."""
+    """Two consecutive DELETEs both succeed; the row is soft-deleted."""
     response = _create_task(admin_user)
     response.raise_for_status()
     task_id = UUID(response.json()["id"])
@@ -278,8 +288,8 @@ def test_delete_task_is_idempotent_soft_delete(admin_user: DATestUser) -> None:
     assert first.status_code == 204
 
     second = _delete_task(admin_user, task_id)
-    # The handler is documented as idempotent — second DELETE on a
-    # missing or already-deleted task returns 204.
+    # The handler is documented as idempotent -- second DELETE on a missing or
+    # already-deleted task returns 204.
     assert second.status_code == 204
 
     row = _get_task_row(task_id)
@@ -293,17 +303,15 @@ def test_delete_task_is_idempotent_soft_delete(admin_user: DATestUser) -> None:
 def test_list_runs_paginates_by_started_at_cursor(admin_user: DATestUser) -> None:
     """``GET /runs?cursor=...`` works.
 
-    Insert a couple of run rows by issuing ``run-now`` twice, then ask
-    for page-size=1 to force a non-null next cursor.
+    Insert a couple of run rows by issuing ``run-now`` twice, then ask for
+    page-size=1 to force a non-null next cursor.
     """
     response = _create_task(admin_user)
     response.raise_for_status()
     task_id = UUID(response.json()["id"])
 
-    # Fire two manual runs so we have at least two run rows. A small
-    # sleep between them gives them distinct ``started_at`` values
-    # (server_default=now() has microsecond resolution but identical
-    # timestamps would still page correctly via the index).
+    # Fire two manual runs so we have at least two run rows. A small sleep
+    # between them gives them distinct ``started_at`` values.
     run_one = _run_now(admin_user, task_id)
     run_one.raise_for_status()
     time.sleep(0.05)

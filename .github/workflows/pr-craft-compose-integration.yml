@@ -93,9 +93,9 @@ jobs:
     needs: changes
     if: needs.changes.outputs.craft_compose == 'true'
     # spot=false: the spot box was reclaimed mid-run ("lost communication");
-    # on-demand avoids it. Real-sandbox suite (Class B/C + docker_e2e), gated to
-    # craft PRs; the fast HTTP-contract tests run as external_dependency_unit
-    # (external_dependency_unit/craft/api), not here.
+    # on-demand avoids it. Real-sandbox suite (Class B/C + docker_e2e) plus the
+    # HTTP-contract tests, all under tests/integration/tests/craft, gated to
+    # craft PRs.
     runs-on:
       - runs-on
       - runner=4cpu-linux-x64
@@ -229,9 +229,8 @@ jobs:
           # failure (clean one-line-per-test progress otherwise).
           set -o pipefail
           mkdir -p ../compose-logs
-          # docker-backed e2e + the remaining real-sandbox craft tests; the k8s
-          # subdir and the HTTP-contract tests (external_dependency_unit/craft/api)
-          # run elsewhere.
+          # docker-backed e2e + the real-sandbox craft tests + the
+          # HTTP-contract tests; only the k8s subdir runs elsewhere.
           PYTHONUNBUFFERED=1 stdbuf -oL -eL py.test \
             -v \
             --tb=short \
